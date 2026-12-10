@@ -171,3 +171,22 @@ cd apps/web && npm run test:e2e:realdb # Playwright E2E（真实 DB，桌面 + �
 - 元数据 / 社区文本 / 官方文本按各自来源的许可使用。
 - **图片默认不随仓库分发**：官方与社区美术版权归权利人所有。`data/images/` 已被 gitignore，通过 `scripts/download_images.py` 在本地缓存。
 - 本项目不隶属于 Bandai / Bandai Namco。
+
+---
+
+## English
+
+DigiDex is a data-quality-first Digimon encyclopedia: trilingual names (Simplified Chinese / English / Japanese), level, attribute, type, field, group, skills, evolution relations (directed many-to-many graph), images, profiles and first appearance.
+
+- Canonical IDs unify the three language names; every record keeps source/provenance and conflict information.
+- Stack: Python 3.12+ pipeline (httpx, SQLite), FastAPI API, SvelteKit web app, SQLite FTS5 search.
+- Pipeline: FETCH -> RAW -> NORMALIZE -> MATCH -> MERGE -> VALIDATE -> DB, with quality reports and sample verification.
+
+```bash
+uv sync
+uv run python scripts/sync_data.py --sources dapi,official,digimons_net
+uv run python -m uvicorn apps.api.main:app --reload
+cd apps/web && npm install && npm run dev
+```
+
+Not affiliated with Bandai / Bandai Namco. Character names and artwork belong to their respective rights holders; this project is for personal research and reference only.
