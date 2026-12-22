@@ -33,3 +33,13 @@
 - 验收：`uv run pytest -q` 全绿（405+ 新增 5 例，12 real-db 跳过）；`uv run ruff check`（本轮文件）全绿；`git diff --check` 干净。
 - 未决：真实库副本复测（P0 第 2 步）仍缺副本，`validate_data`/`verify_samples` 的无库误建空库问题留待 P5 `--db` 注入时一并处理（脚本在无库时应明确报错而非建空文件）；`game_skill` 空表合法状态不变，digidb 修复后未匹配量的人工预期见任务书 P1 完成判据。
 - 提交：本轮 8 文件已提交推送（见提交哈希回写）；`scripts/sync_data.py` 的 P1 两处增量与既有改动同文件暂不入提交，待既有改动单独收口时一并复核。
+
+## P2 Schema v9（hermetic 部分）完成记录（2026-12-23）
+
+- 改动：`SCHEMA_VERSION` 8→9；新增 `_migrate_v9`：在原地迁移中创建三张 M2M 反向索引 `idx_dt_type`、`idx_df_field`、`idx_dg_group`。`create_schema` 对全新库先跑 DDL 再迁移，索引由迁移统一创建（不在 DDL 重复声明，避免旧库路径不一致）。
+- 故意未做（待真实库副本）：枚举 CHECK 重建迁移。理由：CHECK 需先在副本扫描存量非法值并归一为 `unknown`，再走“新建表+拷贝+换名”重建；把重建塞进原地迁移会在扫描/回退未备齐时把正式库置于风险中。扫描口径已在临时库验证（合法枚举集与 `pipeline/core/enums.py` 对齐，注入 bogus 行后计数为 1）。
+- 故意未做（同上待副本）：属性多值表、`external_identifier`、slug 历史、`evolution_edge_source` 四项增量结构，须逐项以 `field_coverage` 对拍为门，不一揽子落地。
+- 回退：v9 索引可由 `DROP INDEX` 无损移除；`user_version` 回退需配合索引删除，正式库升级前先备份（P6）。
+- 验收：`uv run pytest -q` 全绿；ruff 全绿；临时库验证 `user_version=9` 且三索引在位。
+- 证据：`data/reports/schema-v9-scan.json`（记录副本未到位与待办清单；`data/reports/` 被 .gitignore 忽略，仅作本地证据不入仓，报告结论以本进度文件为准）。
+- 提交：`pipeline/core/schema.py` + 本进度文件；`data/reports/schema-v9-scan.json` 不入仓。

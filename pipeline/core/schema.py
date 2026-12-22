@@ -23,7 +23,7 @@ from pathlib import Path
 # the DB's `PRAGMA user_version`. Migrations are additive and never drop or
 # destroy data — an old DB is upgraded in place, so existing rows survive.
 # ---------------------------------------------------------------------------
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
@@ -274,6 +274,31 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    """v8 -> v9: reverse indexes for type/field/group filters + enum CHECK scan.
+
+    Additive only: the three M2M reverse indexes let by-type/by-field/by-group
+    queries start from the lookup table instead of scanning digimon_type /
+    digimon_field / digimon_group (P2 of the next-stage taskbook). The enum
+    CHECK rebuild is deliberately NOT folded into this in-place migration: it
+    requires scanning stored values on a real-DB copy first (unknowns stay
+    legal, illegals normalize to ``unknown``) and a table-rebuild migration
+    with rollback — that runs as its own reviewed step on the copy, not here.
+    Backfill of review fingerprints for legacy NULL rows is likewise deferred
+    to the copy pass (NULLs stay exempt from the partial unique index until
+    re-queued with a fingerprint).
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dt_type ON digimon_type(type_id, digimon_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_df_field ON digimon_field(field_id, digimon_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dg_group ON digimon_group(group_id, digimon_id)"
+    )
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_v1,
     2: _migrate_v2,
@@ -283,6 +308,7 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     6: _migrate_v6,
     7: _migrate_v7,
     8: _migrate_v8,
+    9: _migrate_v9,
 }
 
 
