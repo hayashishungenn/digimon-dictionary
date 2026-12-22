@@ -43,3 +43,13 @@
 - 验收：`uv run pytest -q` 全绿；ruff 全绿；临时库验证 `user_version=9` 且三索引在位。
 - 证据：`data/reports/schema-v9-scan.json`（记录副本未到位与待办清单；`data/reports/` 被 .gitignore 忽略，仅作本地证据不入仓，报告结论以本进度文件为准）。
 - 提交：`pipeline/core/schema.py` + 本进度文件；`data/reports/schema-v9-scan.json` 不入仓。
+
+## P3 API（hermetic 部分）完成记录（2026-12-23）
+
+- 搜索：trigram FTS 双写（`digimon_fts_trg` 与 legacy `digimon_fts` 并存，`rebuild_fts` 同步重建，fixture 旧库自动建表）。分层：exact（单语句 IN 变体集）→ alias-exact（单语句 IN）→ trigram 子串（≥3 字符变体，短路条件为 exact 层已满 `limit`）→ LIKE 回退（<3 字符或 trigram 缺表/失败）。短查询已测：单字「亚」、两字「Ag」经 LIKE 命中 agumon；「Agum」经 trigram 命中（unicode61 实测 0 命中，trigram 1 命中）。
+- 筛选：list/count 仍为两次执行（WHERE 构造已共享同一参数集，但未合并为窗口计数单查），M2M 已有 v9 反向索引承接。窗口计数合并留待副本上用 EXPLAIN + 真实分布验证后再动，避免盲改回归。本阶段不宣称已合并。
+- 进化：响应新增 `requested_depth` / `traversed_depth` / `truncated_at_level`（`depth` 保持旧语义=实际遍历层数）；取边加按层 LIMIT（剩余边预算）；截断时记录命中层级。旧测试（含节点预算边界的对抗用例）全绿。
+- 详情开关：`GET /api/digimon/{id}?include_evolution=false` 跳过内嵌 BFS（返回 null），默认 true 不变。
+- 缓存：meta/list/detail/evolution 带基于快照身份的强 ETag + `Cache-Control: private, max-age=60`，If-None-Match 命中回 304 空体；GZipMiddleware（≥1024 字节）。review 写端点与导出不走 ETag。图片端点缓存头本阶段未动（未确权图片维持现策略）。
+- 验收：`uv run pytest -q` 全绿（含新增 5 例 P3 契约测试）；ruff 全绿；diff-check 干净。真实库同口径耗时对比（benchmark 前后）待 P0 副本到位后补跑，证据 `api-benchmark-after` 不在本阶段冒充。
+- 提交：本阶段 5 文件 + 本进度文件；窗口计数与 benchmark 对比记为未决项。

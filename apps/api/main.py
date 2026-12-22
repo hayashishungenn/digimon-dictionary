@@ -15,8 +15,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
@@ -75,6 +76,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# P3: compress JSON bodies (list/detail responses are the largest payloads).
+# min_size keeps tiny error bodies uncompressed.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+def _etag_response(request: Request, conn, body: dict[str, Any]) -> Response:
+    """JSON response with a dataset-derived ETag (P3).
+
+    The validator changes only when the published snapshot changes, so an
+    unchanged dataset yields 304s across restarts while a republish
+    invalidates every cached response. Callers pass an open connection so the
+    fingerprint read rides the same session (no extra connect).
+    """
+    etag = queries.dataset_fingerprint(conn)
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=60"})
+    return JSONResponse(content=body, headers={"ETag": etag, "Cache-Control": "private, max-age=60"})
 
 
 class _CountingConnection(sqlite3.Connection):
@@ -177,10 +196,10 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/api/meta")
-def meta() -> dict[str, Any]:
+def meta(request: Request) -> Response:
     conn = _db()
     try:
-        return {
+        body = {
             "snapshot": queries.get_snapshot(conn),
             "counts": queries.get_counts(conn),
             "levels": [
@@ -195,6 +214,7 @@ def meta() -> dict[str, Any]:
             "fields": queries.list_fields(conn),
             "groups": queries.list_groups(conn),
         }
+        return _etag_response(request, conn, body)
     finally:
         conn.close()
 
@@ -204,6 +224,7 @@ def meta() -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @app.get("/api/digimon")
 def list_digimon(
+    request: Request,
     level: str | None = None,
     attribute: str | None = None,
     type: str | None = Query(default=None, alias="type"),
@@ -215,7 +236,7 @@ def list_digimon(
     order: str = Query(default="asc", pattern="^(asc|desc)$"),
     limit: int = Query(default=60, ge=1, le=300),
     offset: int = Query(default=0, ge=0),
-) -> dict[str, Any]:
+) -> Response:
     conn = _db()
     try:
         items = queries.list_digimon(
@@ -244,7 +265,7 @@ def list_digimon(
         )
         for it in items:
             it["thumbnail"] = _thumb_servable(it)
-        return {"items": items, "total": total, "limit": limit, "offset": offset}
+        return _etag_response(request, conn, {"items": items, "total": total, "limit": limit, "offset": offset})
     finally:
         conn.close()
 
@@ -273,15 +294,19 @@ def digimon_by_ids(ids: str = Query(..., description="comma-separated digimon id
 
 
 @app.get("/api/digimon/{ident}")
-def digimon_detail(ident: str) -> dict[str, Any]:
+def digimon_detail(
+    ident: str,
+    request: Request,
+    include_evolution: bool = Query(default=True),
+) -> Response:
     conn = _db()
     try:
         base = queries.get_digimon(conn, ident)
         if not base:
             raise HTTPException(404, f"Unknown digimon: {ident}")
-        detail = queries.get_digimon_full(conn, base["id"])
+        detail = queries.get_digimon_full(conn, base["id"], include_evolution=include_evolution)
         detail["thumbnail"] = _thumb_servable(detail)
-        return detail
+        return _etag_response(request, conn, detail)
     finally:
         conn.close()
 
@@ -308,7 +333,7 @@ def search(
 # sub-resources
 # --------------------------------------------------------------------------
 @app.get("/api/digimon/{ident}/evolution")
-def digimon_evolution(ident: str, depth: int = Query(default=1, ge=1, le=3)) -> dict[str, Any]:
+def digimon_evolution(ident: str, request: Request, depth: int = Query(default=1, ge=1, le=3)) -> Response:
     """Local evolution neighbourhood. depth is bounded to 1..3 (P0-1): the
     server rejects anything outside that range so a request can never ask the
     traversal to blow up. Large graphs are additionally budgeted server-side
@@ -318,7 +343,7 @@ def digimon_evolution(ident: str, depth: int = Query(default=1, ge=1, le=3)) -> 
         base = queries.get_digimon(conn, ident)
         if not base:
             raise HTTPException(404, f"Unknown digimon: {ident}")
-        return queries.get_evolution(conn, base["id"], depth=depth)
+        return _etag_response(request, conn, queries.get_evolution(conn, base["id"], depth=depth))
     finally:
         conn.close()
 

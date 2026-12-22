@@ -895,21 +895,38 @@ class CanonicalStore:
             "name_ja, name_romanized, name_en_dub, aliases) "
             "VALUES('delete-all', 0, '', '', '', '', '', '', '')"
         )
+        # P3: trigram twin is rebuilt alongside the legacy unicode61 table;
+        # either table may be absent on a pre-P3 fixture DB, so guard each.
+        has_trg = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='digimon_fts_trg'"
+        ).fetchone() is not None
+        if has_trg:
+            conn.execute(
+                "INSERT INTO digimon_fts_trg(digimon_fts_trg, rowid, canonical_slug, name_zh_cn, name_en, "
+                "name_ja, name_romanized, name_en_dub, aliases) "
+                "VALUES('delete-all', 0, '', '', '', '', '', '', '')"
+            )
         rows = conn.execute(
             """SELECT d.id, d.canonical_slug, d.name_zh_cn, d.name_en, d.name_ja,
                       d.name_romanized, d.name_en_dub,
                       (SELECT GROUP_CONCAT(alias, ' ') FROM digimon_alias a WHERE a.digimon_id = d.id) AS aliases
                FROM digimon d"""
         ).fetchall()
+        payload = [
+            (r["id"], r["canonical_slug"] or "", r["name_zh_cn"] or "", r["name_en"] or "",
+             r["name_ja"] or "", r["name_romanized"] or "", r["name_en_dub"] or "",
+             r["aliases"] or "")
+            for r in rows
+        ]
         conn.executemany(
             "INSERT INTO digimon_fts(rowid, canonical_slug, name_zh_cn, name_en, name_ja, name_romanized, name_en_dub, aliases) VALUES(?,?,?,?,?,?,?,?)",
-            [
-                (r["id"], r["canonical_slug"] or "", r["name_zh_cn"] or "", r["name_en"] or "",
-                 r["name_ja"] or "", r["name_romanized"] or "", r["name_en_dub"] or "",
-                 r["aliases"] or "")
-                for r in rows
-            ],
+            payload,
         )
+        if has_trg:
+            conn.executemany(
+                "INSERT INTO digimon_fts_trg(rowid, canonical_slug, name_zh_cn, name_en, name_ja, name_romanized, name_en_dub, aliases) VALUES(?,?,?,?,?,?,?,?)",
+                payload,
+            )
 
     def write_snapshot(self, notes: str | None = None) -> dict[str, int]:
         counts = self.conn.execute(

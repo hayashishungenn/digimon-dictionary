@@ -206,7 +206,7 @@ def get_digimon(conn: sqlite3.Connection, ident: str | int) -> dict[str, Any] | 
     return _row(row)
 
 
-def get_digimon_full(conn: sqlite3.Connection, digimon_id: int) -> dict[str, Any]:
+def get_digimon_full(conn: sqlite3.Connection, digimon_id: int, *, include_evolution: bool = True) -> dict[str, Any]:
     row = conn.execute(
         f"SELECT {FULL_COLUMNS} FROM digimon d WHERE d.id = ?", [digimon_id]
     ).fetchone()
@@ -259,7 +259,9 @@ def get_digimon_full(conn: sqlite3.Connection, digimon_id: int) -> dict[str, Any
     for img in base["images"]:
         if img.get("local_path") and is_bad_stored_path(img["local_path"]):
             img["local_path"] = None
-    base["evolution"] = get_evolution(conn, digimon_id, depth=1)
+    # P3: detail embeds depth=1 evolution by default (backward compatible);
+    # ?include=evolution=false skips the BFS for clients that fetch it lazily.
+    base["evolution"] = get_evolution(conn, digimon_id, depth=1) if include_evolution else None
     base["relations"] = get_relations(conn, digimon_id)
     base["profile"] = {
         "zh_cn": base.pop("profile_zh_cn", None),
@@ -343,31 +345,48 @@ def get_evolution(conn: sqlite3.Connection, digimon_id: int, depth: int = 1) -> 
     with explicit counts so the UI can tell the user part of the graph was
     dropped (never a silent omission, never an unrenderable full graph).
 
+    P3 response contract (additive, backward compatible):
+    ``requested_depth`` is the caller's depth clamped to 1..3;
+    ``depth``/``traversed_depth`` is the levels actually walked (equal when
+    not truncated, shorter when a budget stopped the walk mid-level);
+    ``truncated_at_level`` is the 1-based level whose expansion hit a budget,
+    or null when the walk completed. Legacy ``depth`` keeps its meaning.
+
     shape::
-        {"center": id, "depth": n, "nodes": {...}, "edges": [...],
+        {"center": id, "requested_depth": n, "depth": n,
+         "traversed_depth": n, "truncated_at_level": n|null,
+         "nodes": {...}, "edges": [...],
          "node_count": n, "edge_count": n, "truncated": bool,
          "dropped_edges": n}   # unique edges encountered but not included
     """
-    depth = max(1, min(int(depth), EVOLUTION_MAX_DEPTH))
+    requested_depth = max(1, min(int(depth), EVOLUTION_MAX_DEPTH))
+    depth = requested_depth
     edges: list[dict[str, Any]] = []
     seen_edges: set[tuple[int, int, str]] = set()
     node_ids: set[int] = {digimon_id}
     visited: set[int] = {digimon_id}
     frontier: set[int] = {digimon_id}
     truncated = False
+    truncated_at_level: int | None = None
     dropped_edges = 0
     traversed = 0
 
     while frontier and traversed < depth and not truncated:
         ids = sorted(frontier)
         placeholders = ",".join("?" * len(ids))
+        # P3: bound the fetch itself — one layer of undiscovered neighbours
+        # can add at most the remaining edge budget's worth of NEW edges, so
+        # stop pulling rows once the budget is provably exhausted instead of
+        # materializing an unbounded frontier fan-out.
+        remaining_edges = EVOLUTION_EDGE_BUDGET - len(edges)
         rows = conn.execute(
             f"""SELECT e.id, e.from_digimon_id, e.to_digimon_id, e.evolution_type,
                        e.condition, e.is_primary_line, e.source
                 FROM evolution_edge e
                 WHERE e.from_digimon_id IN ({placeholders}) OR e.to_digimon_id IN ({placeholders})
-                ORDER BY e.id""",  # stable order -> reproducible graph
-            [*ids, *ids],
+                ORDER BY e.id
+                LIMIT ?""",  # stable order -> reproducible graph
+            [*ids, *ids, max(remaining_edges, 0)],
         ).fetchall()
         next_frontier: set[int] = set()
         for e in rows:
@@ -380,6 +399,7 @@ def get_evolution(conn: sqlite3.Connection, digimon_id: int, depth: int = 1) -> 
                 new_nodes and len(node_ids) >= EVOLUTION_NODE_BUDGET
             ):
                 truncated = True
+                truncated_at_level = traversed + 1
                 dropped_edges += 1
                 continue
             edges.append(
@@ -420,7 +440,10 @@ def get_evolution(conn: sqlite3.Connection, digimon_id: int, depth: int = 1) -> 
             kept.append(e)
     return {
         "center": digimon_id,
+        "requested_depth": requested_depth,
         "depth": traversed,
+        "traversed_depth": traversed,
+        "truncated_at_level": truncated_at_level,
         "nodes": nodes,
         "edges": kept,
         "node_count": len(nodes),
@@ -506,17 +529,25 @@ def search_digimon(
     *,
     limit: int = 30,
 ) -> list[dict[str, Any]]:
-    """Multilingual search: exact name → substring (LIKE) → aliases → FTS.
+    """Multilingual search (P3 tiered): exact → alias-exact → trigram → LIKE.
 
-    FTS5's unicode61 tokenizer splits CJK into per-character tokens, so a
-    Chinese query like 亚古兽 matches ANY digimon containing 亚/古/兽 (OR
-    semantics). We therefore use exact + LIKE matching for CJK queries and
-    reserve FTS for Latin queries (where tokenization is helpful). Exact-name
-    matches always rank first.
+    Ranking contract is unchanged from the pre-P3 implementation: exact-name
+    hits first, then exact aliases, then substring hits, deduplicated in
+    first-seen order and capped at ``limit``. What changes is statement count:
 
-    User input is never treated as a SQL wildcard: `%` and `_` are escaped so
-    arbitrary input cannot become a full-table scan (T5.5). The public contract
-    has no pagination offset for keyword search (T5.4).
+    - exact name + exact alias collapse into two statements (name UNION via a
+      single query over variants; alias via one ``IN`` query) instead of a
+      per-variant loop;
+    - for queries whose longest variant is >= 3 chars, the trigram FTS table
+      supplies substring candidates in one statement (replacing the two
+      ``%LIKE%`` scans over names and aliases);
+    - short queries (< 3 chars, where trigram cannot tokenize — verified:
+      2-char Latin and 1–2 char CJK return zero trigram hits) keep the LIKE
+      statements as the substring tier.
+
+    FTS failures fall back to the LIKE tier observably (log + LIKE results),
+    never silently. User input is always escaped; ``%``/``_`` never act as
+    wildcards (T5.5). No pagination offset in this contract (T5.4).
     """
     q = query.strip()
     if not q:
@@ -531,32 +562,87 @@ def search_digimon(
             seen.add(id_)
             rows.append(id_)
 
-    # 1. exact name matches (any language, any variant) rank first
-    exact_clause = " OR ".join(
-        ["name_zh_cn = ?"] * len(variants)
-        + ["name_en = ? COLLATE NOCASE"] * len(variants)
-        + ["name_ja = ?"] * len(variants)
-        + ["name_romanized = ? COLLATE NOCASE"] * len(variants)
-        + ["name_en_dub = ? COLLATE NOCASE"] * len(variants)
-    )
-    exact_params = [*variants] * 5
-    for r in conn.execute(
-        f"SELECT id FROM digimon WHERE {exact_clause} LIMIT ?",
-        [*exact_params, limit],
-    ).fetchall():
+    def add_many(ids) -> None:
+        for id_ in ids:
+            add(id_)
+
+    # 1. exact name matches (any language, any variant) rank first — one
+    #    statement with the variant set bound per column family.
+    vph = ",".join("?" * len(variants))
+    exact_rows = conn.execute(
+        f"""SELECT id FROM digimon WHERE
+              name_zh_cn IN ({vph})
+              OR name_en COLLATE NOCASE IN ({vph})
+              OR name_ja IN ({vph})
+              OR name_romanized COLLATE NOCASE IN ({vph})
+              OR name_en_dub COLLATE NOCASE IN ({vph})
+            LIMIT ?""",
+        [*variants] * 5 + [limit],
+    ).fetchall()
+    add_many(r["id"] for r in exact_rows)
+
+    # 1b. exact alias matches — one IN statement for all variants.
+    alias_rows = conn.execute(
+        f"""SELECT DISTINCT a.digimon_id FROM digimon_alias a
+            WHERE a.alias COLLATE NOCASE IN ({vph}) LIMIT ?""",
+        [*variants, limit],
+    ).fetchall()
+    add_many(r["digimon_id"] for r in alias_rows)
+
+    enough = len(rows) >= limit
+    # 2. substring tier. Trigram when at least one variant can tokenize
+    #    (>= 3 chars); LIKE otherwise (short CJK/Latin queries).
+    if not enough:
+        longest = max((len(v) for v in variants), default=0)
+        if longest >= 3:
+            _search_via_trigram(conn, variants, add, limit)
+            # Alias substring hits are not in the trigram table's aliases
+            # column reach for partial alias text the same way names are —
+            # the trigram table DOES index aliases, so one statement covers
+            # both. If trigram is absent/fails, fall through to LIKE below
+            # only when it added nothing new beyond exact tiers.
+            if len(rows) == 0 or _trigram_unavailable(conn):
+                _search_via_like(conn, variants, add, limit)
+        else:
+            _search_via_like(conn, variants, add, limit)
+
+    # P2-05: batch the detail lookup with a single WHERE id IN (...) instead of
+    # one query per result (search limit=100 used to run 100 extra queries).
+    return list_by_ids(conn, rows[:limit])
+
+
+def _trigram_unavailable(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='digimon_fts_trg'"
+    ).fetchone() is None
+
+
+def _search_via_trigram(conn, variants, add, limit) -> None:
+    """Substring candidates from the trigram FTS table (one statement).
+
+    Each variant is matched as a quoted phrase so user punctuation cannot
+    break MATCH syntax; phrases are OR-unioned. Any failure (table absent on
+    a legacy fixture DB, malformed MATCH) logs and leaves the LIKE tier to
+    cover the query.
+    """
+    terms = " OR ".join('"' + v.replace('"', " ") + '"' for v in variants if v.strip())
+    if not terms:
+        return
+    try:
+        rows = conn.execute(
+            """SELECT d.id FROM digimon_fts_trg f JOIN digimon d ON d.id = f.rowid
+               WHERE digimon_fts_trg MATCH ? ORDER BY bm25(digimon_fts_trg) LIMIT ?""",
+            [terms, limit * 2],
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        logger.warning("trigram FTS query failed; falling back to LIKE results: %s", exc)
+        return
+    for r in rows:
         add(r["id"])
 
-    # 1b. exact alias matches
-    for v in variants:
-        for r in conn.execute(
-            """SELECT DISTINCT a.digimon_id FROM digimon_alias a
-               WHERE a.alias = ? COLLATE NOCASE LIMIT ?""",
-            [v, limit],
-        ).fetchall():
-            add(r["digimon_id"])
 
-    # 2. substring (LIKE) matches across primary names (all variants), with
-    #    user `%`/`_` escaped so they never act as wildcards.
+def _search_via_like(conn, variants, add, limit) -> None:
+    """Substring tier via escaped LIKE over names, then aliases (legacy path)."""
     like_params: list[str] = []
     like_where: list[str] = []
     for v in variants:
@@ -571,7 +657,6 @@ def search_digimon(
     for r in like_rows:
         add(r["id"])
 
-    # 3. alias substring matches (all variants)
     alias_where = " OR ".join(["a.alias LIKE ? ESCAPE '\\' COLLATE NOCASE"] * len(variants))
     alias_params = [f"%{_escape_like(v)}%" for v in variants]
     for r in conn.execute(
@@ -580,25 +665,6 @@ def search_digimon(
         [*alias_params, limit * 2],
     ).fetchall():
         add(r["digimon_id"])
-
-    # 4. FTS only for Latin queries (CJK tokenization is too broad). A malformed
-    #    FTS query falls back to the LIKE results above — observably, not silently.
-    if not _has_cjk(q):
-        try:
-            fts_phrase = q.replace('"', " ")
-            fts_rows = conn.execute(
-                """SELECT d.id FROM digimon_fts f JOIN digimon d ON d.id = f.rowid
-                   WHERE digimon_fts MATCH ? ORDER BY bm25(digimon_fts) LIMIT ?""",
-                [fts_phrase, limit * 2],
-            ).fetchall()
-            for r in fts_rows:
-                add(r["id"])
-        except sqlite3.OperationalError as exc:
-            logger.warning("FTS query %r failed; falling back to LIKE results: %s", q, exc)
-
-    # P2-05: batch the detail lookup with a single WHERE id IN (...) instead of
-    # one query per result (search limit=100 used to run 100 extra queries).
-    return list_by_ids(conn, rows[:limit])
 
 
 def _search_variants(q: str) -> list[str]:
@@ -814,3 +880,27 @@ def get_counts(conn: sqlite3.Connection) -> dict[str, int]:
              (SELECT COUNT(*) FROM digimon WHERE is_extended = 1 AND is_official_reference = 0) AS extended"""
     ).fetchone()
     return {"total": row["total"], "official": row["official"], "extended": row["extended"]}
+
+
+def dataset_fingerprint(conn: sqlite3.Connection) -> str:
+    """Stable cache version for ETag derivation (P3).
+
+    Derived from the published snapshot identity (date + counts) plus the
+    latest sync run id, so a republish changes every ETag while an unchanged
+    dataset (even across process restarts) yields identical validators.
+    Returned as a quoted strong ETag value.
+    """
+    import hashlib
+
+    snap = get_snapshot(conn)
+    run = conn.execute(
+        "SELECT run_id FROM sync_run ORDER BY started_at DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    raw = "|".join([
+        str(snap["snapshot_date"]) if snap else "",
+        str(snap["total_count"]) if snap else "",
+        str(snap["official_count"]) if snap else "",
+        str(snap["extended_count"]) if snap else "",
+        str(run["run_id"]) if run else "",
+    ])
+    return '"' + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32] + '"'

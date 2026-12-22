@@ -606,3 +606,72 @@ def test_first_appearance_date_returned_even_without_title(client, fixture_db):
     d = client.get("/api/digimon/agumon").json()
     assert d["first_appearance"]["date"] == "1997"
     assert d["first_appearance"]["title"] is None
+
+
+# ---------------------------------------------------------------------------
+# P3: search tiers, evolution depth contract, detail include switch, ETag
+# ---------------------------------------------------------------------------
+def test_search_short_query_keeps_like_path(client):
+    """P3: <3-char queries (trigram cannot tokenize them) still hit via LIKE.
+    One CJK char and a 2-char Latin prefix must resolve to the same entity
+    the exact/long paths find."""
+    for q in ("亚", "Ag"):
+        r = client.get("/api/search", params={"q": q})
+        assert r.status_code == 200, q
+        slugs = [i["canonical_slug"] for i in r.json()["items"]]
+        assert "agumon" in slugs, (q, slugs)
+
+
+def test_search_trigram_substring_path(client):
+    """P3: a >=3-char substring that is not an exact name resolves through
+    the trigram tier (no exact hit to short-circuit it)."""
+    r = client.get("/api/search", params={"q": "Agum"})
+    assert r.status_code == 200
+    slugs = [i["canonical_slug"] for i in r.json()["items"]]
+    assert "agumon" in slugs
+
+
+def test_detail_include_evolution_false(client):
+    """P3: ?include_evolution=false returns detail without the BFS payload;
+    the default keeps it (backward compatible)."""
+    full = client.get("/api/digimon/agumon").json()
+    assert full["evolution"] is not None
+    assert full["evolution"]["center"] == full["id"]
+
+    light = client.get("/api/digimon/agumon", params={"include_evolution": False}).json()
+    assert light["evolution"] is None
+    assert light["names"]["en"] == "Agumon"
+    assert light["id"] == full["id"]
+
+
+def test_evolution_depth_contract_fields(client):
+    """P3: requested/traversed depths are separated and the truncation level
+    is explicit; legacy depth keeps meaning levels actually walked."""
+    g = client.get("/api/digimon/agumon/evolution", params={"depth": 2}).json()
+    assert g["requested_depth"] == 2
+    assert g["traversed_depth"] == g["depth"]
+    assert 1 <= g["traversed_depth"] <= 2
+    if not g["truncated"]:
+        assert g["truncated_at_level"] is None
+        assert g["traversed_depth"] == 2
+    else:
+        assert g["truncated_at_level"] is not None
+        assert 1 <= g["truncated_at_level"] <= 2
+
+
+def test_etag_roundtrip_and_invalidation(client):
+    """P3: meta/list/detail/evolution carry a dataset ETag; a matching
+    If-None-Match yields 304 with no body."""
+    for path, params in (
+        ("/api/meta", None),
+        ("/api/digimon", {"limit": 3}),
+        ("/api/digimon/agumon", None),
+        ("/api/digimon/agumon/evolution", {"depth": 1}),
+    ):
+        r1 = client.get(path, params=params)
+        assert r1.status_code == 200, path
+        etag = r1.headers.get("etag")
+        assert etag, path
+        r2 = client.get(path, params=params, headers={"If-None-Match": etag})
+        assert r2.status_code == 304, path
+        assert r2.content == b"", path

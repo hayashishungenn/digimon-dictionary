@@ -677,6 +677,21 @@ SCHEMA_DDL: list[str] = [
         tokenize='unicode61'
     );
     """,
+    # Trigram twin (P3): substring search for >=3-char Latin/CJK queries.
+    # Short queries (<3 chars) do not tokenize here and keep the LIKE path.
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS digimon_fts_trg USING fts5(
+        canonical_slug,
+        name_zh_cn,
+        name_en,
+        name_ja,
+        name_romanized,
+        name_en_dub,
+        aliases,
+        content='',
+        tokenize='trigram'
+    );
+    """,
 ]
 
 
