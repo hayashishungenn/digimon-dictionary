@@ -66,3 +66,15 @@
 - 验收：前端 `npm run check` 0 errors（372 files）；`npm run build` 成功（adapter-auto 未定环境警告为既有状态）；`npm run test:e2e` 26/26 通过（30.4s）；Python `uv run pytest -q` 全绿；`git diff --check` 干净（仅 CRLF 提示）。Vitest 单测 11 例失败为既有环境问题（jsdom 未提供 localStorage，`localStorage.clear` undefined），与本阶段改动无关，记为未决项待 P5 门禁处理。
 - 未决：1366×768 首屏露首行卡片未做五视口截图实测（hermetic E2E 无截图断言）；单种子预计算成本未测；Vitest localStorage 环境问题。
 
+
+## P5 门禁与部署（hermetic 部分）完成记录（2026-12-23）
+
+- 三档门禁：`scripts/self_check.py --gate hermetic|realdb|publish`（默认 hermetic）。hermetic 档 pytest 带 `-m 'not realdb'`、diagnose 为 SKIP 不计 FAIL、必跑 fixture E2E；realdb/publish 档缺真实 DB 时对应步 SKIP 并报告，不再无库必 FAIL。`pyproject.toml` 注册 `realdb` marker 并默认排除（`addopts -m 'not realdb'`），`tests/integration/test_real_db_smoke.py` 标注 `@pytest.mark.realdb` 且保留缺库 skipif 双重门禁。CI 只跑 hermetic 档（`.github/workflows/ci.yml` 改为 `-m 'not realdb'`，并去掉重复的 cache-dependency-path 行），与本地结论对齐。
+- `--db` 注入：`scripts/validate_data.py`、`scripts/verify_samples.py`、`scripts/export_dataset.py` 均新增 `--db`（默认仍 `data/digidex.sqlite`，旧调用不变）。导出函数签名改为 `db_path=None` 调用期解析，保住既有测试 monkeypatch `DB_PATH` 的契约（定义期默认绑定曾使 4 个导出用例拿错库，已修复并复测通过）；validate 报告目录由所选 DB 位置派生，`--reports-dir` 仍可覆盖。
+- 请求层：per-host TokenBucket（`Fetcher._bucket_for`，按 hostname 分桶，并发锁保护懒创建）；429/503 优先读 `Retry-After`（秒数形，上限 120s），HTTP-date 形回退指数退避；缓存写入原子化（tmp + `os.replace`）；ETag/Last-Modified 持久化到缓存元数据。条件请求语义与既有契约对齐：force=True 全旁路缓存（不读校验器、不发条件头、必打网络并回写），`use_cache=False` 刷新才发 `If-None-Match`/`If-Modified-Since` 并在 304 时回缓存体。无校验器时调用保持旧签名 `get(url, params=...)`，不给极简假客户端塞未知 kwargs。
+- 写端点门禁：`apps/api/main.py` 新增 `_review_writes_enabled()`——`DIGIDEX_ENV=production` 默认 403 关闭 `POST /api/review/{id}/resolve`，仅 `DIGIDEX_ALLOW_REVIEW_WRITES=1/true/yes` 显式开启；非 production 保持可用（含 development 本地工具链）。
+- 图片许可门禁：图片端点按 `digimon_image.license_note` 回 `Cache-Control`——明确授权才 `private, max-age=86400`，空/unknown/unverified/none 一律 `no-store`。本地文件与远端重定向两条路径一致。
+- Vitest localStorage：新增 `apps/web/tests/unit/setup.ts` 内存 Storage 并在 `vitest.config.ts` 注册 `setupFiles`，此前 11 个单测因 jsdom 无 localStorage 全灭，现 15/15 通过。P4 记录的该未决项已关闭。
+- 决策文档：`docs/deployment-decision-2026-12-22.md`（公开部署本阶段非目标，含环境变量清单、备份恢复固定顺序、立项五前置）；`data/reports/image-license-matrix.md`（逐源许可与分发裁定：官方图片不下载、Wikimon 图仅本地缓存、digi-api 内容 CC-BY-SA、第三方游戏素材禁入）；`data/reports/gates-three-tier.md`（三档门禁表）。
+- 验收：`uv run pytest -q` 全绿（含新增 `tests/unit/test_request_cache.py` 5 例）；ruff 本阶段文件全绿；前端单测 15/15；`--db` 对 e2e 夹具冒烟通过（validate 0 errors；verify 固定名单在夹具上仅 4/16 属预期，夹具实体少于真实固定名单，不是注入失败）。
+- 未决：真实库副本到位后的 publish 档实跑（validate/verify/diagnose 六字段）与 benchmark 前后对比仍待 P0/P6；`--keep` 份数与图片备份范围待立项时定（本阶段只固化顺序）；部署 adapter 与托管未定（见决策文档非目标声明）。

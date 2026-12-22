@@ -1,4 +1,4 @@
-# CI quality gates (T7).
+# CI quality gates (T7; tiers aligned with scripts/self_check.py --gate, P5).
 #
 # - Python: locked install, ruff, pytest. Tests are hermetic — they use fixture
 #   DBs and injected source loaders, never a real full data sync.
@@ -37,8 +37,8 @@ jobs:
         run: uv sync --locked
       - name: Lint
         run: uv run ruff check .
-      - name: Test
-        run: uv run pytest -q
+      - name: Test (hermetic gate; realdb deselected by default via pyproject addopts)
+        run: uv run python -m pytest -q --disable-warnings -m 'not realdb'
       - name: Python dependency audit
         run: uvx pip-audit --skip-editable
 

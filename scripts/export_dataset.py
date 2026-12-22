@@ -10,7 +10,7 @@ Fail-safe design (T9):
   quotes, and Unicode; NULL values become empty cells.
 
 Usage:
-    uv run python scripts/export_dataset.py [--formats json,csv,sqlite] [--out exports]
+    uv run python scripts/export_dataset.py [--db PATH] [--formats json,csv,sqlite] [--out exports]
 """
 from __future__ import annotations
 
@@ -191,7 +191,8 @@ def _export_csv(conn: sqlite3.Connection, out_dir: Path) -> None:
     os.replace(edges_tmp, out_dir / "evolution_edges.csv")
 
 
-def _export_sqlite(out_dir: Path) -> None:
+def _export_sqlite(out_dir: Path, db_path: Path | None = None) -> None:
+    db_path = db_path or DB_PATH
     """Backup the DB to a temp file, then atomically replace the target.
 
     The existing target is never unlinked first: a failed backup leaves the old
@@ -201,7 +202,7 @@ def _export_sqlite(out_dir: Path) -> None:
     tmp = out_dir / "digidex.sqlite.tmp"
     if tmp.exists():
         tmp.unlink()
-    src = sqlite3.connect(DB_PATH)
+    src = sqlite3.connect(db_path)
     dst = sqlite3.connect(tmp)
     try:
         src.backup(dst)
@@ -211,9 +212,10 @@ def _export_sqlite(out_dir: Path) -> None:
     os.replace(tmp, dest)
 
 
-def export_dataset(out_dir: Path, formats: list[str]) -> dict:
+def export_dataset(out_dir: Path, formats: list[str], db_path: Path | None = None) -> dict:
+    db_path = db_path or DB_PATH
     out_dir.mkdir(parents=True, exist_ok=True)
-    conn = connect(DB_PATH)
+    conn = connect(db_path)
     try:
         if "json" in formats:
             _export_json(conn, out_dir)
@@ -222,16 +224,17 @@ def export_dataset(out_dir: Path, formats: list[str]) -> dict:
     finally:
         conn.close()
     if "sqlite" in formats:
-        _export_sqlite(out_dir)
+        _export_sqlite(out_dir, db_path)
     return {"formats": formats, "dir": str(out_dir)}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--db", type=Path, default=DB_PATH, help="source database (default: data/digidex.sqlite)")
     ap.add_argument("--formats", default="json,csv,sqlite")
     ap.add_argument("--out", type=Path, default=EXPORTS_DIR)
     args = ap.parse_args(argv)
-    result = export_dataset(args.out, [f.strip() for f in args.formats.split(",")])
+    result = export_dataset(args.out, [f.strip() for f in args.formats.split(",")], args.db)
     print(result)
     return 0
 

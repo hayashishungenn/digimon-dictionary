@@ -41,7 +41,10 @@ migrate-image-paths = "scripts.migrate_image_paths:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-q"
+addopts = "-q -m 'not realdb'"
+markers = [
+    "realdb: tests that require the real data/digidex.sqlite (deselected by default; run with -m realdb)",
+]
 
 [tool.ruff]
 line-length = 100

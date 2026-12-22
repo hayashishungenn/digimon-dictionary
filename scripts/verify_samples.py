@@ -19,7 +19,7 @@ The random sample is seeded (``--seed``, reproducible) and the full result is
 written as JSON when ``--json`` is given, so the gate is auditable.
 
 Usage:
-    uv run python scripts/verify_samples.py [--n 50] [--seed 20260815] [--json PATH]
+    uv run python scripts/verify_samples.py [--db PATH] [--n 50] [--seed 20260815] [--json PATH]
 """
 from __future__ import annotations
 
@@ -184,12 +184,13 @@ def _sample_category(result: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--db", type=Path, default=DB_PATH, help="database to sample (default: data/digidex.sqlite)")
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--json", dest="json_path", type=Path, default=None)
     args = ap.parse_args(argv)
 
-    conn = connect(DB_PATH)
+    conn = connect(args.db)
     try:
         total = conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]
         snap = conn.execute(

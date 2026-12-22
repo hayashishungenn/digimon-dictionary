@@ -39,6 +39,20 @@ def _db_path() -> Path:
     return Path(os.environ.get("DIGIDEX_DB", str(DEFAULT_DB_PATH)))
 
 
+def _review_writes_enabled() -> bool:
+    """Whether the unauthenticated review-resolve write endpoint is exposed.
+
+    Default: enabled only outside production. DIGIDEX_ENV=production disables
+    it (403) unless DIGIDEX_ALLOW_REVIEW_WRITES=1 explicitly opts back in —
+    public instances must never expose an unauthenticated write path (P5).
+    DIGIDEX_ENV=development always keeps it available for local tooling.
+    """
+    env = os.environ.get("DIGIDEX_ENV", "").lower()
+    if env == "production":
+        return os.environ.get("DIGIDEX_ALLOW_REVIEW_WRITES", "").strip() in ("1", "true", "yes")
+    return True
+
+
 def _cors_origins() -> list[str]:
     """CORS allow-list from DIGIDEX_CORS_ORIGINS (comma-separated).
 
@@ -507,6 +521,12 @@ def review_export(
 
 @app.post("/api/review/{review_id}/resolve")
 def resolve_review(review_id: int, body: ResolveReviewRequest) -> dict[str, Any]:
+    if not _review_writes_enabled():
+        raise HTTPException(
+            403,
+            "review writes are disabled on this instance "
+            "(set DIGIDEX_ALLOW_REVIEW_WRITES=1 to enable)",
+        )
     # Review writes must serialize with the sync pipeline: a rebuild preserves
     # resolved/wontfix items from the live DB, so a resolution made mid-sync
     # could otherwise be lost when the candidate replaces the DB (P1-01).
@@ -552,7 +572,7 @@ def digimon_image(ident: str, kind: str):
             raise HTTPException(404, f"Unknown digimon: {ident}")
         digimon_id = base["id"]
         row = conn.execute(
-            """SELECT remote_url, local_path, download_status, content_type
+            """SELECT remote_url, local_path, download_status, content_type, license_note
                FROM digimon_image WHERE digimon_id=? AND image_type=?
                ORDER BY id LIMIT 1""",
             [digimon_id, kind],
@@ -560,13 +580,19 @@ def digimon_image(ident: str, kind: str):
         if row is None:
             # no image of the requested type — fall back to the main art
             row = conn.execute(
-                """SELECT remote_url, local_path, download_status, content_type
+                """SELECT remote_url, local_path, download_status, content_type, license_note
                    FROM digimon_image WHERE digimon_id=? AND image_type='main_image'
                    ORDER BY id LIMIT 1""",
                 [digimon_id],
             ).fetchone()
             if row is None:
                 raise HTTPException(404, "no image for this digimon")
+        license_note = (row["license_note"] or "").strip() if "license_note" in row.keys() else ""
+        _confirmed = bool(license_note) and license_note.lower() not in ("unknown", "unverified", "none")
+        if _confirmed:
+            _img_headers = {"Cache-Control": "private, max-age=86400"}
+        else:
+            _img_headers = {"Cache-Control": "no-store"}
         local = row["local_path"]
         if local:
             # P0-1: resolve against the cache root derived from THIS db (never
@@ -576,10 +602,10 @@ def digimon_image(ident: str, kind: str):
             path = resolve_cached_path(cache_root, local)
             if path is not None and path.is_file():
                 media = row["content_type"] or "image/png"
-                return FileResponse(path, media_type=media)
+                return FileResponse(path, media_type=media, headers=_img_headers)
         if row["remote_url"]:
             # local cache missing (e.g. not yet downloaded) — load the source URL
-            return RedirectResponse(row["remote_url"])
+            return RedirectResponse(row["remote_url"], headers=_img_headers)
         raise HTTPException(404, "image not available")
     finally:
         conn.close()

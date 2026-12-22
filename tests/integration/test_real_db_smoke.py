@@ -21,10 +21,13 @@ from fastapi.testclient import TestClient
 ROOT = Path(__file__).resolve().parents[2]
 REAL_DB = ROOT / "data" / "digidex.sqlite"
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.realdb,
+    pytest.mark.skipif(
     not REAL_DB.exists() or os.environ.get("DIGIDEX_SKIP_REAL_SMOKE") == "1",
     reason="real data/digidex.sqlite not present (run sync_data.py first)",
-)
+    ),
+]
 
 
 @pytest.fixture(scope="module")

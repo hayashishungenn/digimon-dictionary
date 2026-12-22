@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import random
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -73,6 +75,8 @@ class FetchResult:
     content_type: str | None
     from_cache: bool = False
     http_version: str | None = None
+    etag: str | None = None
+    last_modified: str | None = None
 
     @property
     def text(self) -> str:
@@ -101,7 +105,9 @@ class Fetcher:
         headers: dict[str, str] | None = None,
         force: bool = False,
     ) -> None:
-        self._bucket = TokenBucket(rate_per_second)
+        self._rate_per_second = rate_per_second
+        self._buckets: dict[str, TokenBucket] = {}
+        self._buckets_lock = threading.Lock()
         self._timeout = timeout
         self._max_retries = max_retries
         self._force = force
@@ -117,6 +123,33 @@ class Fetcher:
         )
         self._last_request_at = 0.0
         self._lock = threading.Lock()
+
+    # ---- rate limiting / retry helpers ---------------------------------
+    def _bucket_for(self, url: str) -> TokenBucket:
+        """Per-host token bucket (P5): one slow host must not starve others,
+        and a burst against one host stays bounded. Falls back to a single
+        shared bucket for unparseable URLs."""
+        host = urlparse(url).hostname or ""
+        with self._buckets_lock:
+            bucket = self._buckets.get(host)
+            if bucket is None:
+                bucket = TokenBucket(self._rate_per_second)
+                self._buckets[host] = bucket
+            return bucket
+
+    @staticmethod
+    def _retry_after_delay(resp: Any, attempt: int) -> float:
+        """Honor Retry-After on 429/503 (seconds form, capped); else backoff."""
+        raw = ""
+        try:
+            raw = resp.headers.get("retry-after", "") or ""
+        except Exception:
+            raw = ""
+        text = raw.strip()
+        if text.isdigit():
+            return min(float(int(text)), 120.0)
+        # HTTP-date form: fall back to exponential backoff rather than parsing.
+        return _backoff_delay(attempt)
 
     # ---- cache helpers -------------------------------------------------
     def _cache_path(self, key: str) -> Path:
@@ -138,6 +171,8 @@ class Fetcher:
                 content=content,
                 content_type=meta.get("content_type"),
                 from_cache=True,
+                etag=meta.get("etag"),
+                last_modified=meta.get("last_modified"),
             )
         except (OSError, ValueError, KeyError):
             return None
@@ -152,8 +187,13 @@ class Fetcher:
                 "status_code": result.status_code,
                 "content_type": result.content_type,
                 "content_hex": result.content.hex(),
+                "etag": result.etag,
+                "last_modified": result.last_modified,
             }
-            self._cache_path(key).write_text(json.dumps(meta), "utf-8")
+            path = self._cache_path(key)
+            tmp = path.with_name(f".{path.name}.tmp")
+            tmp.write_text(json.dumps(meta), "utf-8")
+            os.replace(tmp, path)
         except OSError:
             logger.warning("Failed to write HTTP cache for %s", result.url)
 
@@ -167,21 +207,42 @@ class Fetcher:
         max_retries: int | None = None,
     ) -> FetchResult:
         key = _cache_key(url, params)
-        if use_cache and not self._force:
-            cached = self._read_cache(key)
-            if cached is not None:
+        # force=True means "ignore the cache entirely" (T4.4 contract): no
+        # shortcut AND no validators read from it — the network is always hit
+        # and its response replaces the cache entry. Conditional revalidation
+        # (P5) applies only to the use_cache=False refresh path, where the
+        # caller wants the cached copy's validators sent but no shortcut.
+        cached: FetchResult | None = None
+        if not self._force:
+            cached = self._read_cache(key) if self._cache_dir is not None else None
+            if use_cache and cached is not None:
                 return cached
+        reval_headers: dict[str, str] = {}
+        if cached is not None:
+            if cached.etag:
+                reval_headers["If-None-Match"] = cached.etag
+            if cached.last_modified:
+                reval_headers["If-Modified-Since"] = cached.last_modified
 
         retries = max_retries if max_retries is not None else self._max_retries
         last_exc: Exception | None = None
         for attempt in range(retries + 1):
-            self._bucket.acquire()
+            self._bucket_for(url).acquire()
             try:
-                resp = self._client.get(url, params=params)
+                # Only pass headers when revalidating: minimal fake clients in
+                # tests (get(url, params=...)) reject unknown kwargs, and the
+                # plain path must stay signature-compatible with them.
+                if reval_headers:
+                    resp = self._client.get(url, params=params, headers=reval_headers)
+                else:
+                    resp = self._client.get(url, params=params)
+                if resp.status_code == 304 and cached is not None:
+                    # Validators still current: serve the cached body.
+                    return cached
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    # Server-busy / rate-limited: back off and retry.
+                    # Server-busy / rate-limited: honor Retry-After, else backoff.
                     if attempt < retries:
-                        time.sleep(_backoff_delay(attempt))
+                        time.sleep(self._retry_after_delay(resp, attempt))
                         continue
                 resp.raise_for_status()
                 result = FetchResult(
@@ -190,8 +251,10 @@ class Fetcher:
                     content=resp.content,
                     content_type=resp.headers.get("content-type"),
                     http_version=getattr(resp, "http_version", None),
+                    etag=resp.headers.get("etag"),
+                    last_modified=resp.headers.get("last-modified"),
                 )
-                if use_cache and not self._force:
+                if use_cache:
                     self._write_cache(key, result)
                 return result
             except httpx.HTTPStatusError as exc:
