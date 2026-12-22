@@ -27,6 +27,14 @@ function load(): Personal {
 			history: Array.isArray(d.history) ? d.history.filter((x: unknown) => typeof x === 'string') : []
 		};
 	} catch {
+		// P4: back up the corrupt raw string before resetting, so a transient
+		// parse failure never destroys the user's notes irrecoverably.
+		try {
+			const rawNow = localStorage.getItem(KEY);
+			if (rawNow) localStorage.setItem(KEY + '.corrupt-backup', rawNow);
+		} catch {
+			// storage unavailable — nothing to back up
+		}
 		return empty(); // corrupted localStorage -> safe empty state
 	}
 }

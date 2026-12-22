@@ -318,13 +318,33 @@ def digimon_detail(
 def search(
     q: str = Query(..., min_length=1),
     limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    level: str | None = None,
+    attribute: str | None = None,
+    type: str | None = Query(default=None, alias="type"),
+    field: str | None = None,
+    group: str | None = None,
+    x_antibody: bool | None = None,
+    official: str | None = Query(default=None, pattern="^(official|extended)$"),
 ) -> dict[str, Any]:
+    """Keyword search with P4 filter superposition + pagination.
+
+    ``count`` remains the number of items on this page (existing clients);
+    ``total`` is the full filtered hit count and ``offset``/``limit`` echo
+    the page window. With no filters and offset=0 the items are identical
+    to the pre-P4 contract.
+    """
     conn = _db()
     try:
-        items = queries.search_digimon(conn, q, limit=limit)
+        filters = dict(level=level, attribute=attribute, type_name=type,
+                       field=field, group=group, x_antibody=x_antibody,
+                       official=official)
+        items = queries.search_digimon(conn, q, limit=limit, offset=offset, **filters)
         for it in items:
             it["thumbnail"] = _thumb_servable(it)
-        return {"query": q, "items": items, "count": len(items)}
+        total = queries.search_count(conn, q, **filters)
+        return {"query": q, "items": items, "count": len(items),
+                "total": total, "limit": limit, "offset": offset}
     finally:
         conn.close()
 

@@ -11,7 +11,7 @@
 	--border-strong: #2e4377;
 	--text: #e9edf7;
 	--text-dim: #98a2bb;
-	--text-faint: #66708c;
+	--text-faint: #8b96b5;
 	/* semantic aliases (UI-P0-1) */
 	--text-secondary: var(--text-dim);
 	--text-muted: var(--text-faint);
@@ -466,6 +466,14 @@ button {
 .input:focus {
 	outline: none;
 	border-color: var(--accent);
+}
+/* P4: keyboard focus must stay visible on inputs — the accent border alone
+   disappears on several backgrounds, so restore the global ring (the more
+   specific :focus-visible rule below wins over .input:focus by source order
+   at equal specificity only when placed last; keep it last). */
+.input:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
 }
 
 .select {

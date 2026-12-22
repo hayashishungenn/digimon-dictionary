@@ -108,8 +108,12 @@ function qs(params: Record<string, string | number | boolean | null | undefined>
 export const api = {
 	meta: () => get<Meta>('/meta'),
 	list: (filters: ListFilters) => get<ListResponse>(`/digimon${qs(filters as never)}`),
-	detail: (ident: string) => get<DigimonDetail>(`/digimon/${ident}`),
-	search: (q: string, limit = 30) => get<SearchResponse>(`/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+	detail: (ident: string, includeEvolution = true) =>
+		get<DigimonDetail>(`/digimon/${ident}?include_evolution=${includeEvolution}`),
+	search: (q: string, filters: ListFilters | number = {}) =>
+		get<SearchResponse>(
+			`/search${qs({ q, ...(typeof filters === 'number' ? { limit: filters } : filters) } as never)}`
+		),
 	evolution: (ident: string, depth = 1) => get<EvolutionGraph>(`/digimon/${ident}/evolution?depth=${depth}`),
 	skills: (ident: string) => get<Skill[]>(`/digimon/${ident}/skills`),
 	group: (name: string) => get<GroupResponse>(`/groups/${encodeURIComponent(name)}`),

@@ -333,7 +333,7 @@ EVOLUTION_MAX_DEPTH = 3
 EVOLUTION_NODE_BUDGET = 500
 EVOLUTION_EDGE_BUDGET = 2500
 
-_NODE_COLUMNS = "id, canonical_slug, name_zh_cn, name_en, name_ja, level, main_image"
+_NODE_COLUMNS = "id, canonical_slug, name_zh_cn, name_en, name_ja, level, main_image, thumbnail"
 
 
 def get_evolution(conn: sqlite3.Connection, digimon_id: int, depth: int = 1) -> dict[str, Any]:
@@ -425,13 +425,21 @@ def get_evolution(conn: sqlite3.Connection, digimon_id: int, depth: int = 1) -> 
     if node_ids:
         node_list = sorted(node_ids)
         placeholders = ",".join("?" * len(node_list))
-        nodes = {
-            r["id"]: dict(r)
-            for r in conn.execute(
+        # thumbnail exists on the canonical schema (pipeline/core/schema.py);
+        # hand-built minimal DBs (unit tests) may lack it — fall back to the
+        # pre-thumbnail column set instead of failing the whole graph.
+        try:
+            rows = conn.execute(
                 f"SELECT {_NODE_COLUMNS} FROM digimon WHERE id IN ({placeholders})",
                 node_list,
             ).fetchall()
-        }
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                f"SELECT {', '.join(c.strip() for c in _NODE_COLUMNS.split(',') if c.strip() != 'thumbnail')} "
+                f"FROM digimon WHERE id IN ({placeholders})",
+                node_list,
+            ).fetchall()
+        nodes = {r["id"]: {**dict(r), "thumbnail": None} if "thumbnail" not in r.keys() else dict(r) for r in rows}
     # an edge is only kept when both endpoints resolved; any missing node (e.g.
     # a deleted entity) would break the graph, so drop such edges explicitly.
     kept: list[dict[str, Any]] = []
@@ -528,6 +536,14 @@ def search_digimon(
     query: str,
     *,
     limit: int = 30,
+    offset: int = 0,
+    level: str | None = None,
+    attribute: str | None = None,
+    type_name: str | None = None,
+    field: str | None = None,
+    group: str | None = None,
+    x_antibody: bool | None = None,
+    official: str | None = None,
 ) -> list[dict[str, Any]]:
     """Multilingual search (P3 tiered): exact → alias-exact → trigram → LIKE.
 
@@ -547,7 +563,15 @@ def search_digimon(
 
     FTS failures fall back to the LIKE tier observably (log + LIKE results),
     never silently. User input is always escaped; ``%``/``_`` never act as
-    wildcards (T5.5). No pagination offset in this contract (T5.4).
+    wildcards (T5.5).
+
+    P4 pagination/filter superposition (supersedes T5.4): ``offset`` slices
+    the ranked id list, ``total`` comes from :func:`search_count`, and the
+    ``level``/``attribute``/``type_name``/``field``/``group``/``x_antibody``/
+    ``official`` filters narrow the ranked list to the same semantics as
+    :func:`list_digimon`. The keyword-only call (no filters, offset 0) is
+    byte-for-byte the pre-P4 result. Ranking is preserved across pages
+    because filtering happens on the ranked order, not per-tier SQL.
     """
     q = query.strip()
     if not q:
@@ -566,6 +590,14 @@ def search_digimon(
         for id_ in ids:
             add(id_)
 
+    # P4: with filters/offset the page is a slice of the filtered ranking, so
+    # tiers must collect offset+limit candidates (and, when filtering, the
+    # whole ranked list is needed to know the true total). Keyword-only
+    # first-page calls keep the pre-P4 window exactly. Must be computed
+    # BEFORE tier 1, which already binds `window` as its LIMIT.
+    paged = offset > 0 or any(v is not None for v in (level, attribute, type_name, field, group, x_antibody, official))
+    window = 100000 if paged else limit
+
     # 1. exact name matches (any language, any variant) rank first — one
     #    statement with the variant set bound per column family.
     vph = ",".join("?" * len(variants))
@@ -577,7 +609,7 @@ def search_digimon(
               OR name_romanized COLLATE NOCASE IN ({vph})
               OR name_en_dub COLLATE NOCASE IN ({vph})
             LIMIT ?""",
-        [*variants] * 5 + [limit],
+        [*variants] * 5 + [window],
     ).fetchall()
     add_many(r["id"] for r in exact_rows)
 
@@ -585,30 +617,87 @@ def search_digimon(
     alias_rows = conn.execute(
         f"""SELECT DISTINCT a.digimon_id FROM digimon_alias a
             WHERE a.alias COLLATE NOCASE IN ({vph}) LIMIT ?""",
-        [*variants, limit],
+        [*variants, window],
     ).fetchall()
     add_many(r["digimon_id"] for r in alias_rows)
 
-    enough = len(rows) >= limit
+    enough = len(rows) >= window
     # 2. substring tier. Trigram when at least one variant can tokenize
     #    (>= 3 chars); LIKE otherwise (short CJK/Latin queries).
     if not enough:
         longest = max((len(v) for v in variants), default=0)
         if longest >= 3:
-            _search_via_trigram(conn, variants, add, limit)
+            _search_via_trigram(conn, variants, add, window)
             # Alias substring hits are not in the trigram table's aliases
             # column reach for partial alias text the same way names are —
             # the trigram table DOES index aliases, so one statement covers
             # both. If trigram is absent/fails, fall through to LIKE below
             # only when it added nothing new beyond exact tiers.
             if len(rows) == 0 or _trigram_unavailable(conn):
-                _search_via_like(conn, variants, add, limit)
+                _search_via_like(conn, variants, add, window)
         else:
-            _search_via_like(conn, variants, add, limit)
+            _search_via_like(conn, variants, add, window)
 
     # P2-05: batch the detail lookup with a single WHERE id IN (...) instead of
     # one query per result (search limit=100 used to run 100 extra queries).
-    return list_by_ids(conn, rows[:limit])
+    ranked = _apply_search_filters(conn, rows, level=level, attribute=attribute,
+                                   type_name=type_name, field=field, group=group,
+                                   x_antibody=x_antibody, official=official)
+    return list_by_ids(conn, ranked[offset:offset + limit])
+
+
+def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
+                          type_name=None, field=None, group=None,
+                          x_antibody=None, official=None) -> list[int]:
+    """Narrow a ranked search id list by the list-page filters (P4).
+
+    Preserves ranking order. With no filters active this is the identity
+    (zero extra SQL). M2M filters use EXISTS so a digimon matching through
+    several join rows is never duplicated.
+    """
+    if (level is None and attribute is None and type_name is None and field is None
+            and group is None and x_antibody is None and official is None):
+        return list(ranked_ids)
+    if not ranked_ids:
+        return []
+    where: list[str] = ["d.id IN (%s)" % ",".join("?" * len(ranked_ids))]
+    params: list[Any] = list(ranked_ids)
+    if level:
+        where.append("d.level = ?"); params.append(level)
+    if attribute:
+        where.append("d.attribute = ?"); params.append(attribute)
+    if type_name:
+        where.append("EXISTS (SELECT 1 FROM digimon_type dt JOIN type t ON t.id = dt.type_id "
+                     "WHERE dt.digimon_id = d.id AND t.name = ?)")
+        params.append(type_name)
+    if field:
+        where.append("EXISTS (SELECT 1 FROM digimon_field df JOIN field f ON f.id = df.field_id "
+                     "WHERE df.digimon_id = d.id AND f.name = ?)")
+        params.append(field)
+    if group:
+        where.append("EXISTS (SELECT 1 FROM digimon_group dg JOIN grp g ON g.id = dg.group_id "
+                     "WHERE dg.digimon_id = d.id AND g.name = ?)")
+        params.append(group)
+    if x_antibody is not None:
+        where.append("d.x_antibody = ?"); params.append(1 if x_antibody else 0)
+    if official == "official":
+        where.append("d.is_official_reference = 1")
+    elif official == "extended":
+        where.append("d.is_extended = 1 AND d.is_official_reference = 0")
+    keep = {r[0] for r in conn.execute(
+        f"SELECT d.id FROM digimon d WHERE {' AND '.join(where)}", params).fetchall()}
+    return [i for i in ranked_ids if i in keep]
+
+
+def search_count(conn: sqlite3.Connection, query: str, **filters: Any) -> int:
+    """Total ranked hits for a keyword search under the same filters (P4).
+
+    Runs the identical tiering as :func:`search_digimon` with a large window
+    and counts the filtered ranking, so page totals always agree with what
+    paged searches return.
+    """
+    ids = search_digimon(conn, query, limit=100000, offset=0, **filters)
+    return len(ids)
 
 
 def _trigram_unavailable(conn: sqlite3.Connection) -> bool:

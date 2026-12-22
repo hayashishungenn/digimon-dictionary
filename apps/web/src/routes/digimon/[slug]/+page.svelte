@@ -157,6 +157,16 @@
 {:else if error}
 	<ErrorState message={error} retry={load} />
 {:else if data}
+	<nav class="detail-nav mono" aria-label="本页章节">
+		<a href="#sec-basic">基本信息</a>
+		<a href="#sec-profile">简介</a>
+		<a href="#sec-skills">技能</a>
+		<a href="#sec-evo">进化</a>
+		<a href="#sec-related">相关形态</a>
+		<a href="#sec-game">游戏数据</a>
+		<a href="#sec-conflicts">冲突</a>
+		<a href="#sec-source">来源</a>
+	</nav>
 	<div class="breadcrumb" aria-label="面包屑">
 		<a href="/">首页</a><span class="sep">/</span>
 		<a href="/">图鉴</a><span class="sep">/</span>
@@ -166,7 +176,7 @@
 		<div class="detail-art">
 			<button
 				class="fav {isFavorite(data.id) ? 'on' : ''}"
-				aria-label={isFavorite(data.id) ? '取消收藏' : '收藏'}
+				aria-label={isFavorite(data.id) ? `取消收藏 ${data.names.zh_cn ?? data.names.en ?? data.canonical_slug}` : `收藏 ${data.names.zh_cn ?? data.names.en ?? data.canonical_slug}`}
 				onclick={() => toggleFavorite(data!.id)}
 			>{isFavorite(data.id) ? '★' : '☆'}</button>
 			<PlaceholderImage
@@ -215,8 +225,8 @@
 					<span class="faint mono" style="font-size:11px">别名</span>
 					<div class="alias-list">
 						{#each data.aliases as a}
-							<span class="alias-chip" title={`${a.alias_type}${a.language ? ` · ${a.language}` : ''}${a.source ? ` · ${a.source}` : ''}`}>
-								{a.alias}
+							<span class="alias-chip" title={`${a.alias_type}${a.language ? ` · ${a.language}` : ''}${a.source ? ` · ${a.source}` : ''}${a.verified ? ' · 已核验' : ' · 未核验'}`}>
+								{a.alias}{#if a.verified}<span class="alias-verified" aria-label="已核验">✓</span>{/if}
 							</span>
 						{/each}
 					</div>
@@ -226,55 +236,71 @@
 	</div>
 
 	<SectionHeader title="基本信息 Basic Data" code="DATA" />
+	<span id="sec-basic" class="anchor"></span>
 	<div class="basic-grid">
 		<div class="basic-cell"><div class="k">等级 Level</div><div class="v">
-			{levelLabel(data.level ?? 'unknown')}
+			{#if data.level && data.level !== 'unknown'}
+				{levelLabel(data.level)}
+			{:else}
+				<span class="no-data">不明（来源未提供）</span>
+			{/if}
 			{#if data.level_2}<span class="xros-tag">{data.level_2}</span>{/if}
 		</div></div>
-		<div class="basic-cell"><div class="k">属性 Attribute</div><div class="v">{attrLabel(data.attribute ?? 'unknown')}</div></div>
-		{#if data.types.length}
-			<div class="basic-cell">
-				<div class="k">类型 Type</div>
-				<div class="v">{data.types.map((t) => t.name).join(' / ')}</div>
+		<div class="basic-cell"><div class="k">属性 Attribute</div><div class="v">
+			{#if data.attribute && data.attribute !== 'unknown'}
+				{attrLabel(data.attribute)}
+			{:else}
+				<span class="no-data">不明（来源未提供）</span>
+			{/if}
+		</div></div>
+		<div class="basic-cell">
+			<div class="k">类型 Type</div>
+			<div class="v">
+				{#if data.types.length}{data.types.map((t) => t.name).join(' / ')}{:else}<span class="no-data">暂无类型记录</span>{/if}
 			</div>
-		{/if}
-		{#if data.first_appearance.date || data.first_appearance.title}
-			<div class="basic-cell">
-				<div class="k">首次登场</div>
-				<div class="v">
-					{#if data.first_appearance.title}
-						{data.first_appearance.title}{data.first_appearance.medium ? `（${data.first_appearance.medium}）` : ''}
-					{:else}
-						<span class="faint">标题未记录</span>
-					{/if}
-					{#if data.first_appearance.date}
-						<span class="faint"> · {data.first_appearance.date}</span>
-					{/if}
-				</div>
+		</div>
+		<div class="basic-cell">
+			<div class="k">首次登场</div>
+			<div class="v">
+				{#if data.first_appearance.title}
+					{data.first_appearance.title}{data.first_appearance.medium ? `（${data.first_appearance.medium}）` : ''}
+				{:else}
+					<span class="faint">标题未记录</span>
+				{/if}
+				{#if data.first_appearance.date}
+					<span class="faint"> · {data.first_appearance.date}</span>
+				{:else}
+					<span class="no-data">日期未记录</span>
+				{/if}
 			</div>
-		{/if}
-		{#if data.fields.length}
-			<div class="basic-cell">
-				<div class="k">适应领域 Field</div>
-				<div class="v">
+		</div>
+		<div class="basic-cell">
+			<div class="k">适应领域 Field</div>
+			<div class="v">
+				{#if data.fields.length}
 					{#each data.fields as f}<span class="field-pill">{f.name}</span>{/each}
-				</div>
+				{:else}
+					<span class="no-data">暂无领域记录</span>
+				{/if}
 			</div>
-		{/if}
-		{#if data.groups.length}
-			<div class="basic-cell">
-				<div class="k">所属组织 Group</div>
-				<div class="v">
+		</div>
+		<div class="basic-cell">
+			<div class="k">所属组织 Group</div>
+			<div class="v">
+				{#if data.groups.length}
 					{#each data.groups as g}
 						<a class="group-pill" href={`/group/${encodeURIComponent(g.name)}`}>{g.name_zh ?? g.name}</a>
 					{/each}
-				</div>
+				{:else}
+					<span class="no-data">暂无组织记录</span>
+				{/if}
 			</div>
-		{/if}
+		</div>
 	</div>
 
+	<span id="sec-profile" class="anchor"></span>
+	<SectionHeader title="简介 Profile" code="PROF" />
 	{#if data.profile.zh_cn || data.profile.en || data.profile.ja}
-		<SectionHeader title="简介 Profile" code="PROF" />
 		<div class="profile-block">
 			{#if data.profile.zh_cn}
 				<p>{data.profile.zh_cn}</p>
@@ -300,8 +326,16 @@
 				{/if}
 			</div>
 		</div>
+	{:else}
+		<div class="profile-block">
+			<p class="no-data">暂无可靠简介（已接入来源未提供）</p>
+			<div class="profile-meta">
+				<span class="prov-status unverified">无来源记录</span>
+			</div>
+		</div>
 	{/if}
 
+	<span id="sec-skills" class="anchor"></span>
 	<SectionHeader title="必杀技 / 技能 Skills" code="SKL" aside={data.skills.length ? `${data.skills.length} 项` : '暂无'} />
 	{#if data.skills.length > 0}
 		<div class="skill-list">
@@ -317,7 +351,8 @@
 						{/if}
 					</div>
 					{#if s.description_zh_cn}<div class="s-desc">{s.description_zh_cn}</div>{/if}
-					{#if s.description_en && !s.description_zh_cn}<div class="s-desc dim">{s.description_en}</div>{/if}
+					{#if s.description_ja && !s.description_zh_cn}<div class="s-desc dim">{s.description_ja}</div>{/if}
+					{#if s.description_en && !s.description_zh_cn && !s.description_ja}<div class="s-desc dim">{s.description_en}</div>{/if}
 					{#if !(s.description_zh_cn || s.description_en || s.description_ja)}
 						<div class="s-desc no-data">无描述（来源未提供说明）</div>
 					{/if}
@@ -328,6 +363,7 @@
 		<div class="no-data">暂无可靠技能资料</div>
 	{/if}
 
+	<span id="sec-evo" class="anchor"></span>
 	<SectionHeader title="进化 Evolution" code="EVO" />
 	{#if evoLoading}
 		<div class="evo-status">
@@ -340,25 +376,32 @@
 			<button class="btn" onclick={expandEvo}>重试展开</button>
 		</div>
 	{/if}
-	{#if data.evolution.truncated}
-		<div class="evo-status warn" role="status">
-			进化关系达到预算上限（500 节点 / 2500 边），已截断：仅展示 {data.evolution.node_count} 节点 / {data.evolution.edge_count} 边，另有 {data.evolution.dropped_edges} 条边未展示。
-			建议使用较浅深度查看。
+	{#if data.evolution}
+		{#if data.evolution.truncated}
+			<div class="evo-status warn" role="status">
+				进化关系达到预算上限（500 节点 / 2500 边），已截断：仅展示 {data.evolution.node_count} 节点 / {data.evolution.edge_count} 边，另有 {data.evolution.dropped_edges} 条边未展示。
+				建议使用较浅深度查看。
+			</div>
+		{/if}
+		<EvolutionGraph
+			graph={data.evolution}
+			centerId={data.id}
+			canExpand={evoDepth < MAX_EVO_DEPTH && !evoLoading}
+			onExpand={expandEvo}
+		/>
+		<div class="faint mono" style="font-size:11px;margin-top:6px">
+			当前深度 {data.evolution.depth ?? evoDepth} / 最大 {MAX_EVO_DEPTH} ·
+			{data.evolution.node_count ?? 0} 节点 / {data.evolution.edge_count ?? 0} 边
+			{#if data.evolution.truncated}
+				（截断）
+			{/if}
+		</div>
+	{:else}
+		<div class="evo-status">
+			<span class="faint">进化图未随详情返回</span>
+			<button class="btn" onclick={expandEvo}>加载进化图</button>
 		</div>
 	{/if}
-	<EvolutionGraph
-		graph={data.evolution}
-		centerId={data.id}
-		canExpand={evoDepth < MAX_EVO_DEPTH && !evoLoading}
-		onExpand={expandEvo}
-	/>
-	<div class="faint mono" style="font-size:11px;margin-top:6px">
-		当前深度 {data.evolution.depth ?? evoDepth} / 最大 {MAX_EVO_DEPTH} ·
-		{data.evolution.node_count ?? 0} 节点 / {data.evolution.edge_count ?? 0} 边
-		{#if data.evolution.truncated}
-			（截断）
-		{/if}
-	</div>
 	{#if evoDepth > 1}
 		<div class="evo-status">
 			<button class="btn" onclick={() => setDepth(1)}>回到深度 1</button>
@@ -368,8 +411,26 @@
 		</div>
 	{/if}
 
+
+	{#if data.relations.length > 0}
+		<span id="sec-related" class="anchor"></span>
+	<SectionHeader title="相关形态 Related Forms" code="REL" aside={`${data.relations.length} 项`} />
+		<div class="evo-row-wrap">
+			{#each data.relations as r}
+				<a class="evo-node" href={`/digimon/${r.canonical_slug}`}>
+					<span>
+						<span class="n-zh">{r.name_zh_cn ?? '—'}</span>
+						<span class="n-en">{r.name_en}</span>
+						<span class="n-rel">{relTypeLabel(r.relation_type)}</span>
+					</span>
+				</a>
+			{/each}
+		</div>
+	{/if}
+
 	{#if data.game_stats.length > 0}
-		<SectionHeader title="游戏数据 Game Stats" code="GAME" aside={`${data.game_stats.length} 款游戏`} />
+		<span id="sec-game" class="anchor"></span>
+	<SectionHeader title="游戏数据 Game Stats" code="GAME" aside={`${data.game_stats.length} 款游戏`} />
 		<div class="faint" style="font-size:12px;margin-bottom:8px">
 			世界观属性与游戏数值完全分离（规格 §10）。以下为该游戏内的独立数值。
 		</div>
@@ -390,28 +451,9 @@
 		{/each}
 	{/if}
 
-	{#if data.relations.length > 0}
-		<SectionHeader title="相关形态 Related Forms" code="REL" aside={`${data.relations.length} 项`} />
-		<div class="evo-row-wrap">
-			{#each data.relations as r}
-				<a class="evo-node" href={`/digimon/${r.canonical_slug}`}>
-					<span>
-						<span class="n-zh">{r.name_zh_cn ?? '—'}</span>
-						<span class="n-en">{r.name_en}</span>
-						<span class="n-rel">{relTypeLabel(r.relation_type)}</span>
-					</span>
-				</a>
-			{/each}
-		</div>
-	{/if}
-
-	{#if data.name_origin}
-		<SectionHeader title="名称来源 Name Origin" code="ORG" />
-		<div class="profile-block">{data.name_origin}</div>
-	{/if}
-
 	{#if data.conflicts.length > 0}
-		<SectionHeader title="字段冲突 Conflicts" code="CFL" aside={`${data.conflicts.length} 项`} />
+		<span id="sec-conflicts" class="anchor"></span>
+	<SectionHeader title="字段冲突 Conflicts" code="CFL" aside={`${data.conflicts.length} 项`} />
 		<div class="conflict-list">
 			{#each data.conflicts as c}
 				<div class="conflict-item">
@@ -424,6 +466,12 @@
 					{#if c.resolution}
 						<div class="faint" style="font-size:12px">选择：{c.chosen_source} = {c.chosen_value ?? '—'}（{c.resolution}）</div>
 					{/if}
+
+	{#if data.name_origin}
+		<SectionHeader title="名称来源 Name Origin" code="ORG" />
+		<div class="profile-block">{data.name_origin}</div>
+	{/if}
+
 				</div>
 			{/each}
 		</div>
@@ -465,7 +513,8 @@
 	</div>
 
 	{#if data.source.length > 0}
-		<SectionHeader title="数据来源 Source" code="SRC" aside={`${data.source.length} 行`} />
+		<span id="sec-source" class="anchor"></span>
+	<SectionHeader title="数据来源 Source" code="SRC" aside={`${data.source.length} 行`} />
 		<details>
 			<summary class="faint">展开查看字段级出处</summary>
 			<table class="source-table">
@@ -490,6 +539,34 @@
 {/if}
 
 <style>
+	.detail-nav {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin: 10px 0 4px;
+		font-size: 11px;
+	}
+	.detail-nav a {
+		color: var(--text-dim);
+		border: 1px solid var(--border);
+		background: var(--surface);
+		border-radius: 999px;
+		padding: 2px 9px;
+		text-decoration: none;
+	}
+	.detail-nav a:hover {
+		color: var(--accent);
+		border-color: var(--accent);
+	}
+	.anchor {
+		display: block;
+		scroll-margin-top: 84px;
+	}
+	.alias-verified {
+		color: var(--success);
+		margin-left: 3px;
+		font-size: 11px;
+	}
 	.alias-block {
 		margin-top: 14px;
 	}

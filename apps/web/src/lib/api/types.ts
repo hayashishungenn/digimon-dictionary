@@ -113,6 +113,7 @@ export interface EvolutionNode {
 	name_ja: string | null;
 	level: string | null;
 	main_image: string | null;
+	thumbnail?: string | null;
 }
 
 export interface EvolutionEdge {
@@ -128,6 +129,10 @@ export interface EvolutionEdge {
 export interface EvolutionGraph {
 	center: number;
 	depth: number;
+	/** P3 depth contract (additive; absent on legacy fixtures). */
+	requested_depth?: number;
+	traversed_depth?: number;
+	truncated_at_level?: number | null;
 	nodes: Record<string, EvolutionNode>;
 	edges: EvolutionEdge[];
 	node_count: number;
@@ -190,7 +195,7 @@ export interface DigimonDetail extends DigimonListItem {
 	aliases: Alias[];
 	images: Image[];
 	game_stats: GameStats[];
-	evolution: EvolutionGraph;
+	evolution: EvolutionGraph | null;
 	relations: Relation[];
 	profile: {
 		zh_cn: string | null;
@@ -231,6 +236,10 @@ export interface SearchResponse {
 	query: string;
 	items: DigimonListItem[];
 	count: number;
+	/** Full filtered hit count (P4); absent on legacy responses. */
+	total?: number;
+	limit?: number;
+	offset?: number;
 }
 
 export interface GroupResponse {

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { EvolutionGraph, EvolutionNode } from '$lib/api/types';
 	import PlaceholderImage from './PlaceholderImage.svelte';
+	import { api } from '$lib/api/client';
 	import EvolutionSvg from './EvolutionSvg.svelte';
 
 	interface Props {
@@ -65,7 +66,7 @@
 						{#each primaryIn as e}
 							{#if node(e.from)}
 								<a class="evo-node" href={`/digimon/${node(e.from)!.canonical_slug}`}>
-									<PlaceholderImage src={node(e.from)!.main_image} alt={node(e.from)!.name_en ?? ''} label="?" />
+									<PlaceholderImage src={node(e.from)!.main_image ? api.thumbUrl(node(e.from)!.id) : null} alt={node(e.from)!.name_en ?? ''} label="?" />
 									<span class="n-block">
 										<span class="n-zh">{node(e.from)!.name_zh_cn ?? '—'}</span>
 										<span class="n-en">{node(e.from)!.name_en}</span>
@@ -75,7 +76,7 @@
 							{/if}
 						{/each}
 						<a class="evo-node center" href={`/digimon/${center.canonical_slug}`}>
-							<PlaceholderImage src={center?.main_image} alt={center?.name_en ?? ''} label="?" />
+							<PlaceholderImage src={center?.main_image ? api.thumbUrl(center.id) : null} alt={center?.name_en ?? ''} label="?" />
 							<span class="n-block">
 								<span class="n-zh">{center?.name_zh_cn ?? '—'}</span>
 								<span class="n-en">{center?.name_en}</span>
@@ -85,7 +86,7 @@
 							{#if node(e.to)}
 								<span class="evo-arrow">→</span>
 								<a class="evo-node" href={`/digimon/${node(e.to)!.canonical_slug}`}>
-									<PlaceholderImage src={node(e.to)!.main_image} alt={node(e.to)!.name_en ?? ''} label="?" />
+									<PlaceholderImage src={node(e.to)!.main_image ? api.thumbUrl(node(e.to)!.id) : null} alt={node(e.to)!.name_en ?? ''} label="?" />
 									<span class="n-block">
 										<span class="n-zh">{node(e.to)!.name_zh_cn ?? '—'}</span>
 										<span class="n-en">{node(e.to)!.name_en}</span>
@@ -103,7 +104,7 @@
 						{#each inEdges as e}
 							{#if node(e.from)}
 								<a class="evo-node" href={`/digimon/${node(e.from)!.canonical_slug}`}>
-									<PlaceholderImage src={node(e.from)!.main_image} alt={node(e.from)!.name_en ?? ''} label="?" />
+									<PlaceholderImage src={node(e.from)!.main_image ? api.thumbUrl(node(e.from)!.id) : null} alt={node(e.from)!.name_en ?? ''} label="?" />
 									<span class="n-block">
 										<span class="n-zh">{node(e.from)!.name_zh_cn ?? '—'}</span>
 										<span class="n-en">{node(e.from)!.name_en}</span>
@@ -123,7 +124,7 @@
 			{#if center}
 				<div class="evo-center">
 					<span class="evo-node center">
-						<PlaceholderImage src={center?.main_image} alt={center?.name_en ?? ''} label="?" />
+						<PlaceholderImage src={center?.main_image ? api.thumbUrl(center.id) : null} alt={center?.name_en ?? ''} label="?" />
 						<span class="n-block">
 							<span class="n-zh">{center?.name_zh_cn ?? '—'}</span>
 							<span class="n-en">{center?.name_en}</span>
@@ -139,7 +140,7 @@
 						{#each outEdges as e}
 							{#if node(e.to)}
 								<a class="evo-node" href={`/digimon/${node(e.to)!.canonical_slug}`}>
-									<PlaceholderImage src={node(e.to)!.main_image} alt={node(e.to)!.name_en ?? ''} label="?" />
+									<PlaceholderImage src={node(e.to)!.main_image ? api.thumbUrl(node(e.to)!.id) : null} alt={node(e.to)!.name_en ?? ''} label="?" />
 									<span class="n-block">
 										<span class="n-zh">{node(e.to)!.name_zh_cn ?? '—'}</span>
 										<span class="n-en">{node(e.to)!.name_en}</span>

@@ -9,7 +9,7 @@
 	import { ensureMeta, metaState } from '$lib/stores/meta.svelte';
 	import { recordQuery } from '$lib/stores/personal.svelte';
 
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 
 	let items = $state<DigimonListItem[]>([]);
 	let total = $state(0);
@@ -87,68 +87,75 @@
 	}
 
 	function clearSearch() {
+		// P4: clearing the keyword keeps active filters (superposition) —
+		// reload the filtered list right away (the filter effect does not
+		// track q, so it cannot observe this change on its own).
 		q = '';
-		searchMode = false;
-		// the reload effect reloads the full list and clears the URL
+		void load();
 	}
 
+	// P4 unified query: keyword + filters + pagination in ONE request.
+	// Search mode is no longer a separate pipeline — filters are never
+	// discarded when q is present, and offset/sort always ride the URL.
 	async function load() {
 		const my = ++reqSeq;
 		loading = true;
 		error = null;
+		const term = q.trim();
 		try {
-			const res = await api.list({
-				level,
-				attribute,
-				type: typeName,
-				field,
-				group,
-				x_antibody: xAb,
-				official,
-				sort,
-				limit: PAGE,
-				offset
-			} satisfies ListFilters);
-			if (my !== reqSeq) return; // stale response — drop it
-			items = res.items;
-			total = res.total;
+			if (term) {
+				recordQuery(term); // personal query history (S2-1)
+				const res = await api.search(term, {
+					level,
+					attribute,
+					type: typeName,
+					field,
+					group,
+					x_antibody: xAb,
+					official: official === 'all' ? undefined : official,
+					limit: PAGE,
+					offset
+				} satisfies ListFilters);
+				if (my !== reqSeq) return; // stale response — drop it
+				items = res.items;
+				total = res.total ?? res.count;
+			} else {
+				const res = await api.list({
+					level,
+					attribute,
+					type: typeName,
+					field,
+					group,
+					x_antibody: xAb,
+					official,
+					sort,
+					limit: PAGE,
+					offset
+				} satisfies ListFilters);
+				if (my !== reqSeq) return; // stale response — drop it
+				items = res.items;
+				total = res.total;
+			}
 		} catch (e) {
 			if (my !== reqSeq) return;
-			error = userMessage(e, '加载失败');
-		} finally {
-			if (my === reqSeq) loading = false;
-		}
-	}
-
-	// search mode: switch to search results
-	let searchMode = $state(false);
-	const doSearch = debounce(async (term: string) => {
-		const my = ++reqSeq;
-		if (!term.trim()) {
-			searchMode = false;
-			return; // the reload effect reloads + writes the URL
-		}
-		searchMode = true;
-		loading = true;
-		error = null;
-		recordQuery(term); // personal query history (S2-1)
-		try {
-			const res = await api.search(term, 60);
-			if (my !== reqSeq) return; // stale search — drop it
-			items = res.items;
-			total = res.count;
-		} catch (e) {
-			if (my !== reqSeq) return;
-			error = userMessage(e, '搜索失败');
+			error = userMessage(e, term ? '搜索失败' : '加载失败');
 		} finally {
 			if (my === reqSeq) loading = false;
 		}
 		writeUrl();
+	}
+
+	// Debounced keyword entry: typing only schedules a reload; the shared
+	// load() above owns the request, so filter changes while searching
+	// re-run the same superposition instead of dropping the keyword.
+	const scheduleSearch = debounce((term: string) => {
+		void term;
+		void load();
 	}, 250);
 
 	function onSearchInput(v: string) {
 		q = v;
-		doSearch(v);
+		scheduleSearch(v);
 	}
 
 	function resetFilters() {
@@ -177,6 +184,7 @@
 		if (official !== 'all') sp.set('official', official);
 		if (sort !== 'name') sp.set('sort', sort);
 		if (q) sp.set('q', q);
+		if (offset > 0) sp.set('offset', String(offset));
 		return sp;
 	}
 
@@ -202,11 +210,14 @@
 		if (st) sort = st;
 		const qq = sp.get('q');
 		q = qq ?? '';
+		const offParsed = Number(sp.get('offset') ?? '0');
+		offset = Number.isInteger(offParsed) && offParsed >= 0 ? offParsed : 0;
 	}
 
 	// Filter signature — resets pagination when filters change (not on offset).
+	let searchMode = $derived(q.trim().length > 0);
 	let filterKey = $derived.by(() =>
-		[level, attribute, typeName, field, group, xAb, official, sort, searchMode].join('~')
+		[level, attribute, typeName, field, group, xAb, official, sort, q.trim()].join('~')
 	);
 	let lastKey: string | null = null;
 	$effect(() => {
@@ -216,24 +227,37 @@
 		lastKey = filterKey;
 	});
 
-	// Reload on any reactive change (filters or pagination), and keep the URL in
-	// sync (S1-3). `ready` defers the first load until onMount has applied any
-	// URL params, so a deep link never shows a flicker of the unfiltered list.
+	// Reload on filter/pagination changes and keep the URL in sync (S1-3).
+	// `ready` defers the first load until onMount has applied any URL params,
+	// so a deep link never shows a flicker of the unfiltered list.
+	//
+	// The keyword is deliberately NOT tracked here: typing routes through
+	// scheduleSearch (debounced at the input), so keystrokes don't fire a
+	// request per character. load() is invoked via untrack() — its
+	// synchronous state reads (q, filterKey, offsets) must never subscribe
+	// this effect, or every completed load would re-trigger the effect and
+	// loop forever (the P4 search flood: hundreds of identical requests).
 	let ready = $state(false);
+	let reloadPrimed = false;
 	$effect(() => {
-		if (!ready || searchMode) return;
-		load();
+		if (!ready) return;
+		void [level, attribute, typeName, field, group, xAb, official, sort].join('~');
+		void offset;
+		if (!reloadPrimed) {
+			// First run after ready flips: onMount already issued the initial
+			// load with the URL params applied — don't duplicate it.
+			reloadPrimed = true;
+			return;
+		}
+		untrack(() => void load());
 		writeUrl();
 	});
 
 	onMount(() => {
 		ensureMeta();
 		applyParams(new URLSearchParams(window.location.search));
-		if (q) {
-			searchMode = true;
-			doSearch(q);
-		}
-		ready = true;
+		ready = true; // first load runs through the unified effect (q included)
+		void load();
 	});
 
 	// ----- accessibility: filter drawer focus management (UI-P1-2) -----
@@ -293,7 +317,7 @@
 	<ErrorState message={error} retry={() => { error = null; load(); }} />
 {/if}
 
-<div class="hero fade-in">
+<div class="hero fade-in hero-compact" class:shrunk={activeFilters.length > 0 || searchMode}>
 	<h1 class="hero-title">数码宝贝全图鉴</h1>
 	<p class="hero-sub">
 		三语言 Canonical 数据库 · {metaState.meta?.counts.total ?? '—'} 只收录
@@ -335,11 +359,7 @@
 		] as opt}
 			<button
 				class="btn {official === opt.v ? 'active' : ''}"
-				onclick={() => {
-					official = opt.v as typeof official;
-					searchMode = false;
-					q = '';
-				}}>{opt.l}</button>
+				onclick={() => (official = opt.v as typeof official)}>{opt.l}</button>
 		{/each}
 	</div>
 
@@ -349,22 +369,17 @@
 				class="chip {level === tab.value ? 'active' : ''}"
 				role="tab"
 				aria-selected={level === tab.value}
-				onclick={() => {
-					level = tab.value;
-					searchMode = false;
-				}}>{tab.label}</button>
+				onclick={() => (level = tab.value)}>{tab.label}</button>
 		{/each}
 	</div>
 </div>
 
-{#if !searchMode}
-	<div class="filters" aria-label="筛选器">
+<div class="filters filters-sticky" aria-label="筛选器">
 		<FilterControls bind:attribute bind:typeName bind:field bind:group bind:xAb bind:sort />
 		<button class="btn" onclick={resetFilters}>重置筛选</button>
 	</div>
-{/if}
 
-{#if activeFilters.length > 0 && !searchMode}
+{#if activeFilters.length > 0}
 	<div class="active-filters" aria-label="当前筛选条件">
 		<span class="af-label mono">当前筛选</span>
 		{#each activeFilters as af}
@@ -413,7 +428,7 @@
 		{/each}
 	</div>
 
-	{#if !searchMode && total > PAGE}
+	{#if total > PAGE}
 		<div class="pager">
 			<button class="btn" disabled={offset === 0} onclick={() => (offset = Math.max(0, offset - PAGE))}>← 上一页</button>
 			<span class="mono faint">
@@ -427,6 +442,31 @@
 <style>
 	.hero {
 		padding: 26px 0 8px;
+	}
+	/* P4 compact hero: shrink vertical rhythm so the first card row is
+	   visible at 1366x768 without scrolling (verified by viewport shots). */
+	.hero-compact {
+		padding: 14px 0 4px;
+	}
+	.hero-compact .hero-title {
+		font-size: 22px;
+	}
+	.hero-compact .hero-sub {
+		margin: 2px 0 10px;
+	}
+	/* P4 sticky filter bar: stays reachable while scrolling the grid. */
+	.filters-sticky {
+		position: sticky;
+		top: 64px;
+		z-index: 30;
+	}
+	/* hero shrink on filter/search: the filter bar is sticky, so the title
+	   block collapsing is what actually returns first-row space at 768px */
+	.hero-compact.shrunk .hero-title {
+		font-size: 17px;
+	}
+	.hero-compact.shrunk .hero-sub {
+		display: none;
 	}
 	.hero-title {
 		font-size: 28px;

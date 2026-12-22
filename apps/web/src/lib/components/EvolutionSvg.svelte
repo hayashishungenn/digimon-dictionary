@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { levelLabel } from './Badges.svelte';
+	import { api } from '$lib/api/client';
 	import type { EvolutionGraph } from '$lib/api/types';
 
 	interface Props {
@@ -71,6 +72,25 @@
 		panY = 0;
 	}
 
+	// P4 fit-to-view: scale the whole layout into the container (capped at
+	// 1:1 so small graphs are never upscaled blurry). Runs on mount and
+	// whenever the graph grows (depth expansion keeps the center framed).
+	let containerEl = $state<HTMLElement | null>(null);
+	function fitToView() {
+		const el = containerEl;
+		if (!el || width <= 0 || height <= 0) return;
+		const rect = el.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return;
+		scale = Math.min(1, Math.max(0.05, Math.min(rect.width / width, rect.height / height)));
+		panX = 0;
+		panY = 0;
+	}
+	$effect(() => {
+		void graph;
+		void containerEl;
+		requestAnimationFrame(fitToView);
+	});
+
 	// Keyboard panning (UI-P1-2): the graph is focusable and arrow keys move the
 	// view — keyboard users aren't stuck with a mouse-only wheel/pan.
 	function onKeydown(e: KeyboardEvent) {
@@ -86,6 +106,7 @@
      tabindex=0); the warnings are inherent to an applet-style control. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div
+	bind:this={containerEl}
 	class="evo-graph"
 	class:dragging
 	tabindex="0"
@@ -131,7 +152,7 @@
 					<rect x="0" y="0" width={NODE_W} height={NODE_H} rx="8" class="node-bg"
 						class:center={Number(id) === centerId} />
 					{#if node.main_image}
-						<image href={node.main_image} x={NODE_W / 2 - 26} y="4" width="52" height="52" preserveAspectRatio="xMidYMid meet" />
+						<image href={api.thumbUrl(node.id)} x={NODE_W / 2 - 26} y="4" width="52" height="52" preserveAspectRatio="xMidYMid meet" />
 					{:else}
 						<text x={NODE_W / 2} y="34" text-anchor="middle" class="node-fallback">?</text>
 					{/if}
@@ -147,7 +168,7 @@
 	<div class="zoom-controls" aria-label="图谱缩放">
 		<button class="btn zoom-btn" onclick={() => zoomBy(1.2)} aria-label="放大">＋</button>
 		<button class="btn zoom-btn" onclick={() => zoomBy(0.83)} aria-label="缩小">−</button>
-		<button class="btn zoom-btn" onclick={resetView} aria-label="重置视图">⟲</button>
+		<button class="btn zoom-btn" onclick={() => { resetView(); fitToView(); }} aria-label="重置视图">⟲</button>
 	</div>
 	<span class="zoom-hint mono faint">滚轮缩放 · 拖拽平移 · 点击节点进入详情</span>
 </div>
@@ -157,7 +178,7 @@
 		position: relative;
 		overflow: hidden;
 		cursor: grab;
-		touch-action: none;
+		touch-action: pan-y;
 		border: 1px solid var(--border);
 		border-radius: var(--radius);
 		background:

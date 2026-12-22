@@ -377,12 +377,34 @@ def test_search_malformed_fts_and_quotes_are_safe(client):
     assert r.json()["count"] == 0
 
 
-def test_search_no_offset_in_contract(client):
-    """Keyword search is not offset-paginated: the response contract has no
-    offset and an unknown offset param is ignored (T5.4)."""
+def test_search_pagination_contract(client):
+    """P4 supersedes T5.4: keyword search carries offset/total/limit and
+    pages are disjoint slices of one ranking; `count` stays the page size
+    so pre-P4 clients keep working."""
     body = client.get("/api/search", params={"q": "Agumon"}).json()
-    assert "offset" not in body
-    assert body["count"] >= 1
+    assert body["offset"] == 0 and body["limit"] == 30
+    assert body["total"] >= body["count"] >= 1
+    page1 = client.get("/api/search", params={"q": "a", "limit": 2, "offset": 0}).json()
+    page2 = client.get("/api/search", params={"q": "a", "limit": 2, "offset": 2}).json()
+    ids1 = {i["id"] for i in page1["items"]}
+    ids2 = {i["id"] for i in page2["items"]}
+    assert ids1 and ids2 and ids1.isdisjoint(ids2)
+    assert page1["total"] == page2["total"]
+
+
+def test_search_filter_superposition(client, fixture_db):
+    """P4: search narrows by the list filters instead of discarding them —
+    level=ultimate + q must return only ultimate hits, and a filter that
+    excludes the keyword hit must not resurrect it on page 2."""
+    r = client.get("/api/search", params={"q": "Grey", "level": "ultimate"})
+    assert r.status_code == 200
+    body = r.json()
+    assert all(i["level"] == "ultimate" for i in body["items"])
+    assert any(i["canonical_slug"] == "wargreymon" for i in body["items"])
+    assert body["total"] == body["count"]
+
+    r2 = client.get("/api/search", params={"q": "Agumon", "level": "ultimate"})
+    assert r2.json()["total"] == 0
 
 
 def test_relations_express_direction(client):

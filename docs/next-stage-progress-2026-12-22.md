@@ -53,3 +53,16 @@
 - 缓存：meta/list/detail/evolution 带基于快照身份的强 ETag + `Cache-Control: private, max-age=60`，If-None-Match 命中回 304 空体；GZipMiddleware（≥1024 字节）。review 写端点与导出不走 ETag。图片端点缓存头本阶段未动（未确权图片维持现策略）。
 - 验收：`uv run pytest -q` 全绿（含新增 5 例 P3 契约测试）；ruff 全绿；diff-check 干净。真实库同口径耗时对比（benchmark 前后）待 P0 副本到位后补跑，证据 `api-benchmark-after` 不在本阶段冒充。
 - 提交：本阶段 5 文件 + 本进度文件；窗口计数与 benchmark 对比记为未决项。
+
+## P4 前端（hermetic 部分）完成记录（2026-12-23）
+
+- 搜索筛选叠加：后端 `/api/search` 新增 `offset` 与六项筛选（level/attribute/type/field/group/x_antibody/official），响应新增 `total`（`count` 仍为本页条数，旧客户端兼容）；`search_digimon` 在分页/筛选时收集全量窗口再切片，关键词-only 首屏与旧契约逐字一致。前端 `api.search(term, filters)` 统一走一条管线：切换筛选/官方范围/等级不再清空 `q`，`offset` 与排序进 URL（replaceState），搜索模式带分页。首页 hero 压缩（`hero-compact`，筛选/搜索时 `shrunk` 收起副标题收窄标题），筛选条 sticky（top 64px）。
+- 请求循环修复（本阶段关键缺陷）：重载 `$effect` 直接调用 `load()`，而 `load()` 同步读取 `q`/`filterKey` 等响应式状态，effect 订阅了它们，加载完成后状态变化又触发 effect，数秒内发出数百次相同搜索请求、页面卡在加载中（浏览器实测复现）。修复：effect 只订阅筛选与分页状态，`load()` 经 `untrack()` 调用使内部读取不被追踪；去掉上轮 `lastLoadedKey` 哨兵耦合，改一次性 `reloadPrimed` 标记避免启动重复请求；`clearSearch` 显式触发 `load()`（effect 不追踪 `q`）。
+- 详情页：BASIC 六项常驻，缺失显式表达（等级/属性「不明（来源未提供）」、类型/领域/组织「暂无记录」、首次登场日期缺失「日期未记录」）；PROFILE 常驻，无简介时显示「暂无可靠简介（已接入来源未提供）」+ 无来源标记；技能描述输出 `description_ja`（优先级 zh→ja→en）；别名 chip 显示已核验 ✓；段落重排为 DATA→PROF→SKL→EVO→REL→GAME→CFL→MINE→SRC，GAME/冲突/个人段移至 RELATED 之后，新增锚点导航（sec-basic/profile/skills/evo/related/game/conflicts/source，scroll-margin 避开 sticky 顶栏）；`evolution=null`（include_evolution=false）时显示「加载进化图」入口而非解引用崩溃。
+- 进化图：节点图片统一走 `thumbUrl`（列表图与 SVG 图，失败由 PlaceholderImage 兜底）；SVG 图新增 fit-to-view（挂载与展开时按容器自适应缩放，上限 1:1，重置按钮同时复位+适配）；触摸手势 `touch-action: pan-y` 允许纵向滚动。单种子 ELK 预计算样板未做：真实库副本缺失无法量测产物尺寸与 bundle 增量，记为未决项，不预设结论。
+- 复核页：关键词/实体类型 250ms 防抖，stats 与列表解耦（列表即时、stats 节流 1s 且失败不清空列表）；条目可深链到生成实体详情（`detail.canonical_slug` 或 entity_id）。
+- 无障碍：`.input:focus-visible` 恢复焦点环（不再被 `.input:focus` 的 outline:none 吞掉）；`--text-faint` #66708c→#8b96b5，对比度 3.51→5.87（surface）/6.48（page bg）；等级页签恢复 tablist/tab + aria-selected（E2E 选择器依赖，已核）；收藏 aria-label 带实体名（卡片与详情）；个人数据损坏 JSON 在重置前备份原串到 `digidex.personal.v1.corrupt-backup`。
+- 腾讯参考（条件步骤）：未打开 `reverse/` 任何文件，未下载/拆包/引用游戏素材；仅保留 §3/A.3 的公开页面文字结论，不新增验收条款。
+- 验收：前端 `npm run check` 0 errors（372 files）；`npm run build` 成功（adapter-auto 未定环境警告为既有状态）；`npm run test:e2e` 26/26 通过（30.4s）；Python `uv run pytest -q` 全绿；`git diff --check` 干净（仅 CRLF 提示）。Vitest 单测 11 例失败为既有环境问题（jsdom 未提供 localStorage，`localStorage.clear` undefined），与本阶段改动无关，记为未决项待 P5 门禁处理。
+- 未决：1366×768 首屏露首行卡片未做五视口截图实测（hermetic E2E 无截图断言）；单种子预计算成本未测；Vitest localStorage 环境问题。
+

@@ -37,7 +37,7 @@
 <div class="digimon-card" data-testid="digimon-card">
 	<button
 		class="fav {isFavorite(item.id) ? 'on' : ''}"
-		aria-label={isFavorite(item.id) ? '取消收藏' : '收藏'}
+		aria-label={isFavorite(item.id) ? `取消收藏 ${item.name_zh_cn ?? item.name_en ?? item.canonical_slug}` : `收藏 ${item.name_zh_cn ?? item.name_en ?? item.canonical_slug}`}
 		onclick={() => toggleFavorite(item.id)}
 	>{isFavorite(item.id) ? '★' : '☆'}</button>
 	<a class="card-link" href={`/digimon/${item.canonical_slug}`}>

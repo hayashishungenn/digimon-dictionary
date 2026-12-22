@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { api, reviewExportUrl, userMessage, type ReviewListFilters } from '$lib/api/client';
+	import { api, debounce, reviewExportUrl, userMessage, type ReviewListFilters } from '$lib/api/client';
 	import type { ReviewCategory, ReviewItem, ReviewStats, ReviewStatus } from '$lib/api/types';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import ErrorState from '$lib/components/ErrorState.svelte';
@@ -89,17 +89,34 @@
 		});
 	}
 
+	// P4: keyword / entity-type typing is debounced (250ms) and stats are
+	// fetched on a slower cadence than the list, so fast typing does not
+	// hammer /review/stats on every keystroke. Status/category/pager
+	// changes still load immediately.
+	let statsSeq = 0;
+	async function loadStats(): Promise<void> {
+		const mine = ++statsSeq;
+		try {
+			const nextStats = await api.reviewStats();
+			if (mine !== statsSeq) return;
+			stats = nextStats;
+		} catch {
+			// stats are decorative — a failure must not blank the list
+		}
+	}
+	const scheduleStats = debounce(() => void loadStats(), 1000);
+
 	async function load(): Promise<void> {
 		const sequence = ++requestSequence;
 		loading = true;
 		error = null;
 		actionError = null;
 		try {
-			const [list, nextStats] = await Promise.all([api.review(currentFilters()), api.reviewStats()]);
+			const list = await api.review(currentFilters());
 			if (sequence !== requestSequence) return;
 			items = list.items;
 			total = list.total;
-			stats = nextStats;
+			void loadStats();
 		} catch (cause: unknown) {
 			if (sequence !== requestSequence) return;
 			error = userMessage(cause, '复核队列加载失败');
@@ -107,6 +124,7 @@
 			if (sequence === requestSequence) loading = false;
 		}
 	}
+	const scheduleLoad = debounce(() => void load(), 250);
 
 	function writeUrl(): void {
 		const params = new URLSearchParams();
@@ -152,11 +170,13 @@
 	function setEntityType(value: string): void {
 		entityType = value;
 		resetPage();
+		scheduleLoad();
 	}
 
 	function setQuery(value: string): void {
 		query = value;
 		resetPage();
+		scheduleLoad();
 	}
 
 	function previousPage(): void {
@@ -369,6 +389,15 @@
 					<span>created: {item.created_at ?? '—'}</span>
 					<span>run_id: {item.run_id ?? '—'}</span>
 				</div>
+				{#if typeof item.detail?.canonical_slug === 'string'}
+					<div class="review-entity-link mono">
+						生成实体：<a href={`/digimon/${item.detail.canonical_slug}`}>{item.detail.canonical_slug}</a>
+					</div>
+				{:else if item.entity_type === 'digimon' && item.entity_id !== null}
+					<div class="review-entity-link mono">
+						实体：<a href={`/digimon/${item.entity_id}`}>#{item.entity_id}</a>
+					</div>
+				{/if}
 				<details class="review-detail">
 					<summary>查看原始 detail</summary>
 					<pre>{detailText(item)}</pre>
@@ -714,5 +743,13 @@
 		.review-item h2 {
 			font-size: 14px;
 		}
+	}
+	.review-entity-link {
+		margin-top: 6px;
+		font-size: 12px;
+		color: var(--text-dim);
+	}
+	.review-entity-link a {
+		color: var(--accent);
 	}
 </style>
