@@ -149,7 +149,8 @@ def test_zh_simplified_matches_traditional_name():
 def test_ambiguous_name_creates_reviewed_entity_not_silent_merge():
     """Two entities share the same Chinese name 亚古兽 (Agumon base vs the 2006
     form). A record carrying only that name is ambiguous — it must NOT merge to
-    either candidate, and its entity must be flagged for review."""
+    either candidate, and P1 quarantines it: no formal entity is created and a
+    fingerprint-stable review item is queued instead."""
     m = Matcher()
     m.seed_entity("agumon", _official("agumon", "Agumon", "亚古兽"))
     m.seed_entity("agumon-2006", _wikimon("Agumon (2006 Anime Version)", zh="亚古兽"))
@@ -161,10 +162,13 @@ def test_ambiguous_name_creates_reviewed_entity_not_silent_merge():
         extra={},
     )
     slug = m.add(rec)
-    assert slug not in ("agumon", "agumon-2006")  # never merged to the first candidate
-    assert m.entities[slug].needs_review is True
-    assert m.entities[slug].review_reason
-    assert any(q["reason"] == "ambiguous_name" for q in m.review_queue)
+    assert slug == "needs-review"
+    assert slug not in m.entities  # quarantined: never a formal entity
+    assert len(m.entities) == 2  # no fabricated confirmed entity
+    assert all(not e.needs_review for e in m.entities.values())
+    q = [x for x in m.review_queue if x["reason"] == "ambiguous_name"]
+    assert q and q[0]["candidates"] == ["agumon", "agumon-2006"]
+    assert q[0]["fingerprint"] and len(q[0]["fingerprint"]) == 64
 
 
 def test_slug_collision_is_deterministic_and_cjk_fallback_stable():

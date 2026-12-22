@@ -19,6 +19,7 @@ import logging
 
 from pipeline.core.config import RAW_SOURCES
 from pipeline.core.models import SourceDigimon, SourceName
+from pipeline.sources.base import SourceAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +31,13 @@ GAME_NAME = "Digimon Story: Cyber Sleuth"
 _STAT_KEYS = ("hp", "sp", "atk", "def", "int", "spd", "memory", "equip slots")
 
 
-class DigiDbAdapter:
+class DigiDbAdapter(SourceAdapter):
     source = "digidb"
 
     def fetch(self, fetcher=None, force: bool = False) -> list[SourceDigimon]:
         if not DIGIDB_JSON.exists():
             logger.info("digidb: no local dataset at %s (skipping — game stats are optional)", DIGIDB_JSON)
+            self._report(parsed=0, expected=0, complete=True)
             return []
         data = json.loads(DIGIDB_JSON.read_text("utf-8"))
         records: list[SourceDigimon] = []

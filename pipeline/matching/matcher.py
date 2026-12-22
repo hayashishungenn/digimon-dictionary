@@ -137,24 +137,44 @@ class Matcher:
         if len(candidates) == 1:
             return candidates[0], False
         if len(candidates) > 1:
-            # ambiguous exact name: never auto-merge, flag for review
-            self.review_queue.append(
-                {
-                    "reason": "ambiguous_name",
-                    "source": record.source,
-                    "source_id": record.source_id,
-                    "names": [n.value for n in record.names],
-                    "candidates": candidates,
-                }
-            )
-            logger.warning("ambiguous name %s -> %s (review queued)", [n.value for n in names], candidates)
-            return None, True
+            # Ambiguous exact name (spec §33): never auto-merge and never
+            # fabricate a confirmed entity from it. The record is quarantined:
+            # it stays out of ``entities`` (``add`` returns the sentinel below),
+            # and a fingerprint-stable review item records the candidates so a
+            # human can resolve it in manual_review_queue. Priority order is
+            # unchanged; cross-language ambiguity is collected, not short-circuited.
+            import hashlib
+            import json as _json
+            payload = {
+                "reason": "ambiguous_name",
+                "source": record.source,
+                "source_id": record.source_id,
+                "names": [n.value for n in record.names],
+                "candidates": candidates,
+            }
+            fp = hashlib.sha256(
+                _json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            payload["fingerprint"] = fp
+            payload["candidate_slug"] = slug_for_names({n.language: n.value for n in record.names})
+            self.review_queue.append(payload)
+            logger.warning("ambiguous name %s -> %s (quarantined, review queued)", [n.value for n in names], candidates)
+            return "needs-review", True
         return None, False
 
     # -------------------------------------------------------------- assembly
     def add(self, record: SourceDigimon) -> str:
-        """Add a record, returning its canonical slug."""
+        """Add a record, returning its canonical slug.
+
+        Ambiguous records (exact name hits several entities) are quarantined:
+        they never enter ``entities`` and never receive a fabricated slug.
+        ``resolve`` already queued the review item; ``add`` returns the
+        ``needs-review`` sentinel so callers do not mistake it for a real
+        canonical entity.
+        """
         slug, ambiguous = self.resolve(record)
+        if slug == "needs-review":
+            return "needs-review"
         if slug is None:
             slug = slug_for_names({n.language: n.value for n in record.names})
             # ensure uniqueness
@@ -163,11 +183,7 @@ class Matcher:
             while slug in self.entities:
                 slug = f"{base}-{i}"
                 i += 1
-            entity = MatchedEntity(canonical_slug=slug, records=[], confidence="high")
-            if ambiguous:
-                # never let an ambiguous record masquerade as a confirmed entity
-                entity.needs_review = True
-                entity.review_reason = "ambiguous exact name (see manual_review_queue)"
+            entity = MatchedEntity(canonical_slug=slug, records=[])
             self.entities[slug] = entity
             logger.info("new entity: %s (source %s %s)", slug, record.source, record.source_id)
         self.entities[slug].records.append(record)

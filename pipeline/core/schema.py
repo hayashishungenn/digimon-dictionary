@@ -262,6 +262,16 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE manual_review_queue ADD COLUMN run_id TEXT")
     if "note" not in cols:
         conn.execute("ALTER TABLE manual_review_queue ADD COLUMN note TEXT")
+    # P1 (next-stage taskbook): stable fingerprint dedups re-queued items
+    # across rebuilds. Kept in v8 as an additive column so a v8 DB gains the
+    # dedup contract without a destructive rebuild; NULLs are exempt from the
+    # partial unique index (legacy rows keep working until re-queued with one).
+    if "fingerprint" not in cols:
+        conn.execute("ALTER TABLE manual_review_queue ADD COLUMN fingerprint TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_review_fingerprint "
+        "ON manual_review_queue(fingerprint) WHERE fingerprint IS NOT NULL"
+    )
 
 
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {

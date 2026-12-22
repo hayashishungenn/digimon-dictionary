@@ -866,11 +866,24 @@ class CanonicalStore:
             )
 
     def queue_review(self, entity_type: str, entity_id: int | None, reason: str, detail: Any) -> None:
+        # P1 fingerprint: a stable key over (entity_type, entity_id, reason,
+        # canonical detail) so the same problem re-queued on a rebuild does not
+        # duplicate, and a resolved/wontfix decision suppresses regeneration.
+        # The partial unique index on fingerprint enforces this in the DB.
+        canonical = json.dumps(detail, ensure_ascii=False, default=str, sort_keys=True)
+        fp_src = f"{entity_type}|{entity_id}|{reason}|{canonical}"
+        fingerprint = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()
+        # NOTE: the fingerprint index is partial (WHERE fingerprint IS NOT
+        # NULL), so SQLite cannot use the ``ON CONFLICT(fingerprint)`` arbiter
+        # (it requires an index whose predicate the statement can prove, and
+        # it must match the index exactly). INSERT OR IGNORE gives the same
+        # no-duplicate semantics for this insert-only path.
         self.conn.execute(
-            """INSERT INTO manual_review_queue(entity_type, entity_id, reason, detail, run_id)
-               VALUES(?,?,?,?,?)""",
-            [entity_type, entity_id, reason, json.dumps(detail, ensure_ascii=False, default=str),
-             self.run_id],
+            """INSERT OR IGNORE INTO manual_review_queue(entity_type, entity_id, reason, detail, run_id, fingerprint)
+               VALUES(?,?,?,?,?,?)""",
+            [entity_type, entity_id, reason,
+             json.dumps(detail, ensure_ascii=False, default=str),
+             self.run_id, fingerprint],
         )
 
     # ---- finalize -----------------------------------------------------------
