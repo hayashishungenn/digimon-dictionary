@@ -78,3 +78,9 @@
 - 决策文档：`docs/deployment-decision-2026-12-22.md`（公开部署本阶段非目标，含环境变量清单、备份恢复固定顺序、立项五前置）；`data/reports/image-license-matrix.md`（逐源许可与分发裁定：官方图片不下载、Wikimon 图仅本地缓存、digi-api 内容 CC-BY-SA、第三方游戏素材禁入）；`data/reports/gates-three-tier.md`（三档门禁表）。
 - 验收：`uv run pytest -q` 全绿（含新增 `tests/unit/test_request_cache.py` 5 例）；ruff 本阶段文件全绿；前端单测 15/15；`--db` 对 e2e 夹具冒烟通过（validate 0 errors；verify 固定名单在夹具上仅 4/16 属预期，夹具实体少于真实固定名单，不是注入失败）。
 - 未决：真实库副本到位后的 publish 档实跑（validate/verify/diagnose 六字段）与 benchmark 前后对比仍待 P0/P6；`--keep` 份数与图片备份范围待立项时定（本阶段只固化顺序）；部署 adapter 与托管未定（见决策文档非目标声明）。
+
+## 更正：移除 GitHub Actions（2026-12-22，按用户要求）
+
+- 删除 `.github/workflows/ci.yml`（push/PR 触发的 ruff、pytest、前端 check/unit/build、hermetic E2E），`.github/` 目录随之清空。仓库内无其他 GitHub 自动化（无 Dependabot、无 issue/PR 模板、无启用的 git hooks）。
+- P5 中「CI 只跑 hermetic 档、与本地结论对齐」一条随之失效；三档门禁仍由本地 `scripts/self_check.py --gate hermetic|realdb|publish` 承担，pytest 的 `-m 'not realdb'` 默认排除与 `realdb` marker 保留，本地行为不变。
+- `docs/roadmap.md` 的 T7 条目已改为「工作流已移除，同等校验保留在本地 self_check」。

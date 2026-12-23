@@ -660,12 +660,14 @@ def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
         return list(ranked_ids)
     if not ranked_ids:
         return []
-    where: list[str] = ["d.id IN (%s)" % ",".join("?" * len(ranked_ids))]
+    where: list[str] = [f"d.id IN ({','.join('?' * len(ranked_ids))})"]
     params: list[Any] = list(ranked_ids)
     if level:
-        where.append("d.level = ?"); params.append(level)
+        where.append("d.level = ?")
+        params.append(level)
     if attribute:
-        where.append("d.attribute = ?"); params.append(attribute)
+        where.append("d.attribute = ?")
+        params.append(attribute)
     if type_name:
         where.append("EXISTS (SELECT 1 FROM digimon_type dt JOIN type t ON t.id = dt.type_id "
                      "WHERE dt.digimon_id = d.id AND t.name = ?)")
@@ -679,7 +681,8 @@ def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
                      "WHERE dg.digimon_id = d.id AND g.name = ?)")
         params.append(group)
     if x_antibody is not None:
-        where.append("d.x_antibody = ?"); params.append(1 if x_antibody else 0)
+        where.append("d.x_antibody = ?")
+        params.append(1 if x_antibody else 0)
     if official == "official":
         where.append("d.is_official_reference = 1")
     elif official == "extended":

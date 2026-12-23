@@ -33,7 +33,7 @@
 - [x] **可信 raw retention + 增量同步**（T4）：`source_sync` 表真实记录每次运行各源的 run_id/状态/数量/完整度/完整 payload hash；payload 任意字段变化触发重新 merge；相同 payload 第二次同步安全跳过；`--from-raw` 可离线重建 candidate；adapter 的 `force` 真正绕过 HTTP cache。
 - [x] **API 安全 / 搜索 / 响应契约**（T5）：`/api/health` 不泄露本地路径；CORS 由 `DIGIDEX_CORS_ORIGINS` 控制且默认拒绝通配符；搜索 LIKE 转义 `%`/`_`；FTS 失败可观测回退；relation 显式 direction/from_id/to_id；SQLite 异常映射为稳定 JSON 500。
 - [x] **Web 状态一致性 / 可访问性 / hermetic E2E**（T6）：首页/详情请求序号令牌防止旧响应覆盖新结果；进化图不假定节点恒存在；E2E 使用确定性 fixture DB（不联网、不同步、无固定 sleep），覆盖桌面与窄屏。
-- [x] **CI 质量门禁**（T7）：`.github/workflows/ci.yml`（ruff / pytest / npm ci / check / test / build / hermetic E2E），ruff 全仓清零，统一 Python/Node 版本说明。
+- [x] **CI 质量门禁**（T7）：~~`.github/workflows/ci.yml`（ruff / pytest / npm ci / check / test / build / hermetic E2E）~~ —— 2026-12-22 按用户要求移除 GitHub Actions 工作流；同等校验保留在本地 `scripts/self_check.py --gate hermetic`（ruff / pytest `-m 'not realdb'` / web check / unit / build / fixture E2E）。
 - [x] **图片下载失败安全**（T8）：统一 Fetcher（限速/重试/超时），host/content-type 白名单，临时文件 + 原子替换 + 尺寸校验，防 basename 碰撞，失败返回非零。
 - [x] **导出 / 文档 / 交付报告**（T9）：导出全部走临时文件 + 原子替换（失败保留旧文件）；JSON 覆盖全部数据域且无 N+1；SQLite 导出过 `PRAGMA integrity_check`；冲突报告转义 Markdown。
 
