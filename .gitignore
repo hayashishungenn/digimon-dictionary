@@ -61,3 +61,6 @@ Thumbs.db
 # Env / secrets
 .env
 .env.local
+
+# Reverse-engineering workspace (third-party game packages & extracted assets — never commit)
+reverse/

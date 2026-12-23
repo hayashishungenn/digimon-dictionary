@@ -37,6 +37,7 @@ inspect-snapshot = "scripts.inspect_snapshot:main"
 review-queue = "scripts.review_queue:main"
 diagnose = "scripts.diagnose:main"
 migrate-image-paths = "scripts.migrate_image_paths:main"
+ingest-reverse = "scripts.ingest_reverse:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
