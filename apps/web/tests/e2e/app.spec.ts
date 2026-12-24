@@ -450,3 +450,36 @@ test('review queue debounces keyword input (no per-keystroke request storm)', as
 	expect(listRequests.at(-1)).toContain('q=agumon');
 	expect(statsRequests.length).toBeLessThanOrEqual(listRequests.length + 1);
 });
+
+
+test('filter selects share the input styling and are keyboard focusable', async ({ page }) => {
+	// CSS Modules `composes` is not valid in global app.css; verify real computed
+	// styles on the synthetic fixture UI (no real user DB is used).
+	await page.goto('/review');
+	await expect(page.getByRole('heading', { name: '人工复核队列' })).toBeVisible();
+	await page.waitForSelector('.review-toolbar select.select');
+	const input = page.locator('.review-toolbar input.input').first();
+	const select = page.locator('.review-toolbar select.select').first();
+	const styleOf = async (loc: typeof input | typeof select) =>
+		loc.evaluate((el) => {
+			const s = getComputedStyle(el);
+			return {
+				border: s.borderTopColor,
+				bg: s.backgroundColor,
+				radius: s.borderTopLeftRadius,
+				font: s.fontSize
+			};
+		});
+	const inStyle = await styleOf(input);
+	const selStyle = await styleOf(select);
+	expect(selStyle.border).toBe(inStyle.border);
+	expect(selStyle.bg).toBe(inStyle.bg);
+	expect(selStyle.radius).toBe(inStyle.radius);
+	expect(selStyle.font).toBe(inStyle.font);
+	// custom arrow background applied after removing `composes`
+	const bgImage = await select.evaluate((el) => getComputedStyle(el).backgroundImage);
+	expect(bgImage).toContain('data:image/svg+xml');
+	// keyboard focus reaches the select and keeps a visible focus treatment
+	await select.focus();
+	expect(await select.evaluate((el) => el === document.activeElement)).toBe(true);
+});

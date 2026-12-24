@@ -43,6 +43,8 @@ from pipeline.core.schema import (
     connect_readonly,
     create_schema,
     verify_integrity,
+    verify_publishable_database,
+    write_uri,
 )
 from pipeline.core.sync_state import SyncState
 from pipeline.matching.matcher import Matcher
@@ -545,15 +547,76 @@ def _preserve_sync_history(db_path: Path, conn: sqlite3.Connection) -> None:
         old.close()
 
 
+def _target_sidecars(target: Path) -> dict[str, Path]:
+    return {s: Path(str(target) + s) for s in ("-wal", "-shm", "-journal")}
+
+
+def _quiesce_target_for_replace(target: Path) -> None:
+    """Prove `target` has no readers/writers or unhandled WAL/journal, or raise.
+
+    Never deletes target sidecars. A clean SQLite rw open + checkpoint +
+    exclusive begin + close is used to let SQLite itself retire harmless empty
+    WAL/SHM files; if any sidecar survives (e.g. a reader still holds the DB) or
+    a non-empty WAL/hot journal exists, the publish is refused.
+    """
+    sidecars = _target_sidecars(target)
+    if not target.exists():
+        residual = [p.name for p in sidecars.values() if p.exists()]
+        if residual:
+            raise RuntimeError(
+                f"target database is absent but sidecar files exist ({residual}); refusing to publish"
+            )
+        return
+    if sidecars["-journal"].exists():
+        raise RuntimeError("target database has a journal file (hot/unhandled); refusing to publish")
+    wal = sidecars["-wal"]
+    if wal.exists() and wal.stat().st_size > 0:
+        raise RuntimeError(
+            f"target database has an unhandled WAL ({wal.stat().st_size} bytes); "
+            "refusing to publish over it"
+        )
+    if not verify_integrity(target):
+        raise RuntimeError("target database failed physical integrity check; refusing to publish")
+    try:
+        conn = sqlite3.connect(write_uri(target), uri=True, timeout=1.0)
+        try:
+            conn.execute("PRAGMA busy_timeout = 1000")
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = int(row[0]) if row else -1
+            if busy != 0:
+                raise RuntimeError(
+                    f"target database is busy (active readers/writers; checkpoint busy={busy})"
+                )
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"target database is locked/busy; refusing to publish: {exc}") from exc
+    remaining = [p.name for p in _target_sidecars(target).values() if p.exists()]
+    if remaining:
+        raise RuntimeError(
+            f"target database still has sidecar files after quiesce ({remaining}); refusing to publish"
+        )
+
+
 def _publish(candidate: Path, target: Path) -> None:
     """Atomically replace the live DB with the (checkpointed) candidate.
 
-    The caller must have closed every connection to `candidate` first
-    (Windows refuses os.replace on open files).
+    Candidate and target are both validated immediately before the atomic
+    replace: the candidate must be a self-contained publishable DB (physical,
+    current schema, FK clean, non-empty business data, no sidecars) and the
+    target must be quiescent (no readers/writers, no unhandled WAL/journal).
+    Target sidecars are never deleted to bypass these checks.
     """
+    if any(p.exists() for p in _target_sidecars(candidate).values()):
+        raise RuntimeError(f"candidate is not self-contained (sidecars present): {candidate}")
+    if not verify_publishable_database(candidate):
+        raise RuntimeError(f"candidate failed publishable database verification: {candidate}")
+    _quiesce_target_for_replace(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     os.replace(candidate, target)
-    # main file moved; drop any leftover -wal/-shm/-journal sidecars
+    # main file moved; drop only the candidate's leftover sidecars (ours)
     cleanup_db_files(candidate)
     logger.info("published %s (atomic replace)", target)
 
@@ -1186,11 +1249,14 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
             return 1
         conn = None
 
-        # Candidate corruption guard: the candidate must be a self-consistent
-        # SQLite file before it replaces the live DB (S0-1).
-        if not verify_integrity(candidate):
+        # Candidate guard: self-contained (no sidecars), physically valid,
+        # current schema, FK-clean and with business rows before replacing the
+        # live DB. verify_integrity is kept as the first explicit gate.
+        cleanup_sidecars(candidate)  # only the candidate's own empty sidecars
+        if not verify_integrity(candidate) or not verify_publishable_database(candidate):
             logger.error(
-                "candidate integrity check failed; NOT published (live DB unchanged)"
+                "candidate failed publishable/integrity verification; NOT published "
+                "(live DB unchanged)"
             )
             cleanup_db_files(candidate)
             return 1
@@ -1198,6 +1264,12 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         _publish(candidate, db_path)
         db_published = True
         db_sha = _sha256(db_path)
+        if not db_sha:
+            logger.error(
+                "DATABASE PUBLISHED but post-publish checksum could not be computed; "
+                "refusing to mark the snapshot complete"
+            )
+            return 1
         # promote the staged quality report right after the DB replace — before
         # the manifest is written — so data/reports/ describes the live DB and
         # the manifest's report_sha256 matches the final promoted file (P2-01).

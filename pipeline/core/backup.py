@@ -99,6 +99,64 @@ def list_backups(backup_root: Path = BACKUP_DIR) -> list[Path]:
     )
 
 
+def _consistent_db_copy(src_path: Path, dst_path: Path) -> None:
+    """Copy a SQLite database through its online backup API (WAL-safe)."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(str(src_path))
+    try:
+        src.execute("PRAGMA busy_timeout = 5000")
+        dst = sqlite3.connect(str(dst_path))
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def _validate_db_backup(copy_path: Path, *, source_db: Path | None = None) -> bool:
+    """Physical + FK + key-table validation for a copied backup DB."""
+    if not verify_integrity(copy_path):
+        return False
+    for suffix in ("-wal", "-shm", "-journal"):
+        if Path(str(copy_path) + suffix).exists():
+            return False
+    try:
+        conn = connect_readonly(copy_path, immutable=True)
+        try:
+            if conn.execute("PRAGMA foreign_key_check").fetchall():
+                return False
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()}
+            if "digimon" not in tables:
+                return False
+            copy_info = (
+                int(conn.execute("PRAGMA user_version").fetchone()[0]),
+                int(conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]),
+            )
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    if source_db is not None:
+        try:
+            src = sqlite3.connect(str(source_db))
+            try:
+                src_info = (
+                    int(src.execute("PRAGMA user_version").fetchone()[0]),
+                    int(src.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]),
+                )
+            finally:
+                src.close()
+        except sqlite3.Error:
+            return False
+        if copy_info != src_info:
+            return False
+    return True
+
+
 def create_backup(
     *,
     db_path: Path,
@@ -111,27 +169,31 @@ def create_backup(
     manual_review_path: Path | None = None,
     keep: int | None = None,
     images_dir: Path | None = None,
+    lock: bool = True,
 ) -> Path:
     """Create a backup under the same db lock the sync/restore writers use.
 
-    Holding ``sync_lock`` around the checkpoint + copy guarantees the backup
-    is a consistent snapshot: a concurrent sync publish or review write cannot
-    interleave between the checkpoint and the copy (a lock held elsewhere fails
-    fast as BackupError instead of producing a torn backup).
+    Holding ``sync_lock`` around the backup API snapshot guarantees a
+    consistent copy: a concurrent sync publish or review write cannot
+    interleave (a lock held elsewhere fails fast as BackupError). Callers that
+    already hold the lock pass ``lock=False``.
     """
     if not db_path.exists():
         raise BackupError(f"database does not exist: {db_path}")
+    kwargs = dict(
+        db_path=db_path, out_dir=out_dir, with_images=with_images,
+        state_path=state_path, manifest_path=manifest_path,
+        reports_dir=reports_dir, conflicts_path=conflicts_path,
+        manual_review_path=manual_review_path, keep=keep,
+        images_dir=images_dir,
+    )
+    if not lock:
+        return _create_backup_locked(**kwargs)
     from .lock import SyncLockError, db_lock_path, sync_lock
 
     try:
         with sync_lock(db_lock_path(db_path)):
-            return _create_backup_locked(
-                db_path=db_path, out_dir=out_dir, with_images=with_images,
-                state_path=state_path, manifest_path=manifest_path,
-                reports_dir=reports_dir, conflicts_path=conflicts_path,
-                manual_review_path=manual_review_path, keep=keep,
-                images_dir=images_dir,
-            )
+            return _create_backup_locked(**kwargs)
     except SyncLockError as exc:
         raise BackupError(f"sync in progress; cannot create backup: {exc}") from exc
 
@@ -175,20 +237,6 @@ def _create_backup_locked(
     if not db_path.exists():
         raise BackupError(f"database does not exist: {db_path}")
 
-    # Fold any WAL content into the main DB file BEFORE copying so the backup
-    # copy is complete and self-contained (P1-1). A busy checkpoint is best
-    # effort — warn instead of failing the whole backup.
-    try:
-        from .schema import checkpoint_and_close, connect
-
-        if not checkpoint_and_close(connect(db_path)):
-            print(
-                f"WARNING: WAL checkpoint before backup was busy; the backup may "
-                f"miss un-flushed WAL content ({db_path})"
-            )
-    except Exception:  # noqa: BLE001
-        print(f"WARNING: could not checkpoint {db_path} before backup")
-
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "reports").mkdir(parents=True, exist_ok=True)
 
@@ -207,11 +255,17 @@ def _create_backup_locked(
     }
     for role, src in source_of.items():
         target = out_dir / CORE_FILES[role]
-        if src.exists():
-            shutil.copy2(src, target)
-            copied[role] = target
-        else:
+        if not src.exists():
             missing.append(role)
+            continue
+        if role == "database":
+            # Consistent online snapshot via SQLite's backup API: includes
+            # committed WAL frames and never depends on a raw file copy of an
+            # uncheckpointed WAL (Helium P0-2/P0-4).
+            _consistent_db_copy(src, target)
+        else:
+            shutil.copy2(src, target)
+        copied[role] = target
 
     img_root = images_dir or IMAGES_DIR
     if with_images and img_root.exists():
@@ -224,10 +278,11 @@ def _create_backup_locked(
         includes_images = False
 
     db_copy = out_dir / CORE_FILES["database"]
-    if "database" not in copied or not verify_integrity(db_copy):
+    if "database" not in copied or not verify_integrity(db_copy) \
+            or not _validate_db_backup(db_copy, source_db=db_path):
         # leave no half-built backup dir behind
         shutil.rmtree(out_dir, ignore_errors=True)
-        raise BackupError(f"backed-up database failed integrity check: {db_copy}")
+        raise BackupError(f"backed-up database failed validation: {db_copy}")
 
     manifest = read_manifest(manifest_path) or {}
     db_sha = _sha256(db_copy)
@@ -348,6 +403,20 @@ def validate_backup(backup_dir: Path) -> dict:
         )
     if not verify_integrity(db_copy):
         raise BackupError(f"backup database failed SQLite integrity_check: {db_copy}")
+    try:
+        _conn = connect_readonly(db_copy, immutable=True)
+        try:
+            if _conn.execute("PRAGMA foreign_key_check").fetchall():
+                raise BackupError(f"backup database failed foreign_key_check: {db_copy}")
+            _tables = {r[0] for r in _conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()}
+            if "digimon" not in _tables:
+                raise BackupError(f"backup database has no digimon table: {db_copy}")
+        finally:
+            _conn.close()
+    except sqlite3.Error as exc:
+        raise BackupError(f"backup database is unreadable: {db_copy}: {exc}") from exc
 
     schema_version = meta.get("schema_version") or _read_user_version(db_copy)
     if schema_version and int(schema_version) > SCHEMA_VERSION:

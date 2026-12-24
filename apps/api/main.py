@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field
 
 from pipeline.core.enums import Attribute, Level
-from pipeline.core.schema import readonly_uri
+from pipeline.core.schema import readonly_uri, write_uri
 
 from . import queries
 
@@ -83,9 +83,20 @@ def _cors_origins() -> list[str]:
     return origins
 
 
+def _db_file_ready(db: Path) -> bool:
+    """Cheap identity check for API requests: real non-empty SQLite file."""
+    try:
+        if not db.is_file() or db.stat().st_size < 16:
+            return False
+        with db.open("rb") as fh:
+            return fh.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db_ready = _db_path().exists()
+    app.state.db_ready = _db_file_ready(_db_path())
     yield
 
 
@@ -148,7 +159,9 @@ def _open_readonly(db: Path) -> _CountingConnection:
 
 
 def _open_write(db: Path) -> _CountingConnection:
-    conn = sqlite3.connect(str(db), factory=_CountingConnection)
+    # mode=rw (never mode=rwc): a path that vanished between the existence
+    # check and connect must fail instead of silently creating an empty DB.
+    conn = sqlite3.connect(write_uri(db), uri=True, factory=_CountingConnection, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
@@ -161,6 +174,14 @@ def _db() -> Any:
     db = _db_path()
     if not db.exists():
         raise HTTPException(503, "Dataset not synced yet. Run `uv run python scripts/sync_data.py`.")
+    try:
+        if db.is_file() and db.stat().st_size == 0:
+            raise HTTPException(503, "Database file is empty; run `uv run python scripts/sync_data.py`.")
+    except OSError:
+        raise HTTPException(503, "Database file is unreadable.") from None
+    # A non-empty corrupt file is opened as before so the stable JSON 500
+    # handler reports "database query failed" (existing contract); writes use
+    # _db_write's stricter header/identity gate.
     return _open_readonly(db)
 
 
@@ -169,12 +190,31 @@ def _db_write() -> Any:
 
     The API is otherwise read-only; only a human marking a review item
     resolved/wontfix writes, and that goes through the pipeline's normal
-    SQLite pragmas (WAL, foreign keys).
+    SQLite pragmas (WAL, foreign keys). The target must already exist and be a
+    real SQLite file; it is opened mode=rw so a TOCTOU disappearance can never
+    create an empty database. Lock/missing errors map to 409/503.
     """
     db = _db_path()
-    if not db.exists():
+    if not db.is_file():
         raise HTTPException(503, "Dataset not synced yet. Run `uv run python scripts/sync_data.py`.")
-    return _open_write(db)
+    if not _db_file_ready(db):
+        raise HTTPException(503, "Database file is empty or not a valid SQLite database.")
+    try:
+        return _open_write(db)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            raise HTTPException(409, "Database is busy; retry shortly.") from exc
+        raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
+
+
+def _validate_filter_enum(value: str | None, allowed: set[str], name: str) -> None:
+    if value is not None and value not in allowed:
+        raise HTTPException(422, f"invalid {name}: {value!r}")
+
+
+_LEVEL_VALUES = {lv.value for lv in Level}
+_ATTRIBUTE_VALUES = {attr.value for attr in Attribute}
 
 
 _MAX_SQLITE_INT = 2**63 - 1
@@ -269,7 +309,7 @@ def health() -> dict[str, Any]:
     # Deliberately no db_path / absolute filesystem info (T5.1).
     return {
         "ok": True,
-        "db_ready": _db_path().exists(),
+        "db_ready": _db_file_ready(_db_path()),
         "service": "digidex-api",
     }
 
@@ -316,6 +356,8 @@ def list_digimon(
     limit: int = Query(default=60, ge=1, le=300),
     offset: int = Query(default=0, ge=0, le=1_000_000),
 ) -> Response:
+    _validate_filter_enum(level, _LEVEL_VALUES, "level")
+    _validate_filter_enum(attribute, _ATTRIBUTE_VALUES, "attribute")
     conn = _db()
     try:
         items = queries.list_digimon(
@@ -395,7 +437,7 @@ def digimon_detail(
 def search(
     q: str = Query(..., min_length=1),
     limit: int = Query(default=30, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     level: str | None = None,
     attribute: str | None = None,
     type: str | None = Query(default=None, alias="type"),
@@ -411,6 +453,8 @@ def search(
     the page window. With no filters and offset=0 the items are identical
     to the pre-P4 contract.
     """
+    _validate_filter_enum(level, _LEVEL_VALUES, "level")
+    _validate_filter_enum(attribute, _ATTRIBUTE_VALUES, "attribute")
     conn = _db()
     try:
         filters = dict(level=level, attribute=attribute, type_name=type,
@@ -509,7 +553,7 @@ def list_review(
     q: str | None = None,
     category: str | None = Query(default=None, pattern="^(external_target|matching_failure|conflict|wikitext|other)$"),
     limit: int = Query(default=200, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
 ) -> dict[str, Any]:
     conn = _db()
     try:
@@ -606,6 +650,11 @@ def resolve_review(review_id: int, body: ResolveReviewRequest) -> dict[str, Any]
                     row = queries.resolve_review_item(conn, review_id, status=body.status, note=body.note)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" in msg or "busy" in msg:
+                        raise HTTPException(409, "Database is busy; retry shortly.") from exc
+                    raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
                 if row is None:
                     raise HTTPException(404, f"no open review item #{review_id}")
             finally:

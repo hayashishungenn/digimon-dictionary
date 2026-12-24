@@ -7,6 +7,7 @@ conservative — we never hammer target sites.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -146,7 +147,7 @@ class Fetcher:
         self._cache_dir = cache_dir
         self._client = httpx.Client(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,  # redirects are followed per-hop in get()
             headers=self._headers,
             limits=httpx.Limits(max_connections=max_concurrency, max_keepalive_connections=max_concurrency),
         )
@@ -193,17 +194,33 @@ class Fetcher:
             if not path.exists():
                 return None
             meta = json.loads(path.read_text("utf-8"))
-            content = bytes.fromhex(meta["content_hex"])
+            # Valid JSON with the wrong shape/types is not a cache hit: reject
+            # safely instead of raising TypeError/AttributeError mid-fetch.
+            if not isinstance(meta, dict):
+                return None
+            url = meta.get("url")
+            status = meta.get("status_code")
+            content_hex = meta.get("content_hex")
+            if not isinstance(url, str) or not url:
+                return None
+            if isinstance(status, bool) or not isinstance(status, int):
+                return None
+            if not isinstance(content_hex, str):
+                return None
+            for opt in ("content_type", "etag", "last_modified"):
+                if meta.get(opt) is not None and not isinstance(meta.get(opt), str):
+                    return None
+            content = bytes.fromhex(content_hex)
             return FetchResult(
-                url=meta["url"],
-                status_code=meta["status_code"],
+                url=url,
+                status_code=status,
                 content=content,
                 content_type=meta.get("content_type"),
                 from_cache=True,
                 etag=meta.get("etag"),
                 last_modified=meta.get("last_modified"),
             )
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             return None
 
     def _write_cache(self, key: str, result: FetchResult) -> None:
@@ -240,6 +257,35 @@ class Fetcher:
             logger.warning("Failed to write HTTP cache for %s", result.url)
 
     # ---- fetch ----------------------------------------------------------
+    @staticmethod
+    def _check_url(url: str, allowed_hosts: set[str] | None = None) -> None:
+        """Validate scheme/host before a request (and on every redirect hop).
+
+        Only http/https are permitted. localhost, private/link-local/loopback
+        IPs and non-approved hosts are rejected before any connection is made.
+        """
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise httpx.HTTPError(f"refusing non-http(s) or hostless URL: {url!r}")
+        host = parsed.hostname.lower().rstrip(".")
+        if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+            raise httpx.HTTPError(f"refusing local/private target: {url!r}")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None and (
+            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+            or ip.is_multicast or ip.is_unspecified
+        ):
+            raise httpx.HTTPError(f"refusing private/loopback target: {url!r}")
+        if allowed_hosts is not None:
+            allowed = {h.lower().rstrip(".") for h in allowed_hosts}
+            if host not in allowed:
+                raise httpx.HTTPError(
+                    f"host {host!r} is not in the allowed host set for this request"
+                )
+
     def get(
         self,
         url: str,
@@ -247,6 +293,9 @@ class Fetcher:
         params: dict[str, Any] | None = None,
         use_cache: bool = True,
         max_retries: int | None = None,
+        allowed_hosts: set[str] | None = None,
+        max_redirects: int = 5,
+        max_bytes: int | None = None,
     ) -> FetchResult:
         key = _cache_key(url, params)
         # force=True means "ignore the cache entirely" (T4.4 contract): no
@@ -258,7 +307,10 @@ class Fetcher:
         if not self._force:
             cached = self._read_cache(key) if self._cache_dir is not None else None
             if use_cache and cached is not None:
-                return cached
+                if max_bytes is not None and len(cached.content) > max_bytes:
+                    cached = None
+                else:
+                    return cached
         reval_headers: dict[str, str] = {}
         if cached is not None:
             if cached.etag:
@@ -271,15 +323,49 @@ class Fetcher:
         for attempt in range(retries + 1):
             self._bucket_for(url).acquire()
             try:
-                # Only pass headers when revalidating: minimal fake clients in
-                # tests (get(url, params=...)) reject unknown kwargs, and the
-                # plain path must stay signature-compatible with them.
-                if reval_headers:
-                    resp = self._client.get(url, params=params, headers=reval_headers)
-                else:
-                    resp = self._client.get(url, params=params)
+                current_url = url
+                current_params = params
+                first = True
+                redirects = 0
+                resp = None
+                while True:
+                    self._check_url(current_url, allowed_hosts)
+                    if first and reval_headers:
+                        resp = self._client.get(current_url, params=current_params,
+                                                headers=reval_headers)
+                    elif current_params is not None:
+                        resp = self._client.get(current_url, params=current_params)
+                    else:
+                        resp = self._client.get(current_url)
+                    # If an injected/custom client auto-followed redirects, still
+                    # validate every hop it visited before trusting the response.
+                    history = getattr(resp, "history", None) or []
+                    for h in history:
+                        h_url = str(getattr(h, "url", ""))
+                        if h_url:
+                            self._check_url(h_url, allowed_hosts)
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = (resp.headers.get("location") or "").strip()
+                        if not loc:
+                            break
+                        redirects += 1
+                        if redirects > max_redirects:
+                            raise httpx.HTTPError(
+                                f"too many redirects (> {max_redirects}) fetching {url}"
+                            )
+                        next_url = urljoin(current_url, loc)
+                        self._check_url(next_url, allowed_hosts)
+                        current_url = next_url
+                        current_params = None
+                        first = False
+                        continue
+                    break
+                if resp is None:
+                    raise httpx.HTTPError(f"no response for {url}")
+                self._check_url(str(getattr(resp, "url", current_url)), allowed_hosts)
                 if resp.status_code == 304 and cached is not None:
-                    # Validators still current: serve the cached body.
+                    # Validators still current: serve the verified cached copy
+                    # unchanged (never overwrite it with a 304's empty body).
                     return cached
                 if resp.status_code in (429, 500, 502, 503, 504):
                     # Server-busy / rate-limited: honor Retry-After, else backoff.
@@ -287,6 +373,20 @@ class Fetcher:
                         _sleep(self._retry_after_delay(resp, attempt))
                         continue
                 resp.raise_for_status()
+                if max_bytes is not None:
+                    declared = resp.headers.get("content-length")
+                    if declared is not None:
+                        try:
+                            if int(declared) > max_bytes:
+                                raise httpx.HTTPError(
+                                    f"response Content-Length {declared} exceeds limit {max_bytes}"
+                                )
+                        except ValueError:
+                            pass
+                    if len(resp.content) > max_bytes:
+                        raise httpx.HTTPError(
+                            f"response body {len(resp.content)} bytes exceeds limit {max_bytes}"
+                        )
                 result = FetchResult(
                     url=str(resp.url),
                     status_code=resp.status_code,
@@ -296,13 +396,18 @@ class Fetcher:
                     etag=resp.headers.get("etag"),
                     last_modified=resp.headers.get("last-modified"),
                 )
-                if use_cache:
+                # Successful 200 replaces/stores the cache — including the
+                # conditional-refresh path (use_cache=False + cached): a 200
+                # means the validated copy is stale and must be refreshed.
+                if use_cache or not self._force:
                     self._write_cache(key, result)
                 return result
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                if exc.response.status_code == 404:
-                    # Permanent miss: do not retry, do not cache.
+                status = exc.response.status_code if exc.response is not None else None
+                # Permanent/unauthorized client errors are not retried; only
+                # 408 (timeout) and 429 (already handled above) are transient.
+                if status is not None and 400 <= status < 500 and status not in (408, 429):
                     raise
                 if attempt < retries:
                     _sleep(_backoff_delay(attempt))

@@ -125,10 +125,14 @@ class CanonicalStore:
         row = self.conn.execute("SELECT id FROM type WHERE name = ?", [name]).fetchone()
         if row:
             return row["id"]
-        cur = self.conn.execute("INSERT OR IGNORE INTO type(name) VALUES(?)", [name])
-        if cur.lastrowid:
-            return cur.lastrowid
-        return self.conn.execute("SELECT id FROM type WHERE name = ?", [name]).fetchone()["id"]
+        self.conn.execute("INSERT OR IGNORE INTO type(name) VALUES(?)", [name])
+        # Always re-select by name: after an INSERT OR IGNORE that was ignored
+        # (concurrent/duplicate writer) cur.lastrowid is stale (the previous
+        # insert on this connection) and would return some other type's id.
+        row = self.conn.execute("SELECT id FROM type WHERE name = ?", [name]).fetchone()
+        if row is None:
+            raise sqlite3.IntegrityError(f"type {name!r} missing after INSERT OR IGNORE")
+        return row["id"]
 
     def _ensure_field(self, name: str) -> int:
         row = self.conn.execute("SELECT id FROM field WHERE name = ?", [name]).fetchone()

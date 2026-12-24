@@ -50,6 +50,8 @@ ALLOWED_IMAGE_HOSTS = ("digi-api.com", "wikimon.net")
 _ALLOWED_CONTENT_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp")
 
 THUMB_MAX_EDGE = 128  # px
+MAX_IMAGE_BYTES = 12 * 1024 * 1024  # hard cap per image download
+MAX_IMAGE_EDGE = 8192  # reject implausible / decompression-bomb dimensions
 
 
 def _content_type(suffix: str) -> str:
@@ -96,6 +98,26 @@ def _host_of(url: str) -> str:
     from urllib.parse import urlparse
 
     return (urlparse(url).hostname or "").lower()
+
+
+def _image_url_allowed(url: str | None) -> bool:
+    """Only http(s) URLs on an allow-listed, non-private host may be fetched."""
+    if not url:
+        return False
+    try:
+        from pipeline.core.request import Fetcher
+
+        Fetcher._check_url(url, set(ALLOWED_IMAGE_HOSTS))
+        return True
+    except Exception:  # noqa: BLE001  (non-http(s), private IP, unapproved host)
+        return False
+
+
+def _dimensions_plausible(dims: tuple[int, int] | None) -> bool:
+    if dims is None:
+        return False
+    w, h = dims
+    return 0 < w <= MAX_IMAGE_EDGE and 0 < h <= MAX_IMAGE_EDGE
 
 
 def _content_type_allowed(content_type: str | None) -> bool:
@@ -171,7 +193,7 @@ def _local_path(digimon_id: int, url: str) -> str:
     return main_rel(digimon_id, url)
 
 
-def backfill_metadata(conn, *, cache_root: Path | None = None) -> int:
+def backfill_metadata(conn, *, cache_root: Path | None = None, commit: bool = True) -> int:
     """Backfill width/height/sha256/content_type/fetched_at for every cached
     image from the file on disk (idempotent; used to enrich an already-downloaded
     cache). Returns the number of rows enriched."""
@@ -201,11 +223,13 @@ def backfill_metadata(conn, *, cache_root: Path | None = None) -> int:
              sha256_of(data), _content_type(p.suffix), row["id"]],
         )
         done += 1
-    conn.commit()
+    if commit:
+        conn.commit()
     return done
 
 
-def ensure_thumbnails(conn, *, force: bool = False, cache_root: Path | None = None) -> tuple[int, int]:
+def ensure_thumbnails(conn, *, force: bool = False, cache_root: Path | None = None,
+                      commit: bool = True) -> tuple[int, int]:
     """Derive a local thumbnail for every downloaded main image (P0-3).
 
     Writes ``<cache_root>/thumbs/digi_<id>.png`` (a new derived cache file) and
@@ -294,7 +318,8 @@ def ensure_thumbnails(conn, *, force: bool = False, cache_root: Path | None = No
                     [digimon_id, thumb_rel_path, str(exc)],
                 )
             logger.warning("thumbnail failed for digimon %d: %s", digimon_id, exc)
-    conn.commit()
+    if commit:
+        conn.commit()
     return derived, failed
 
 
@@ -332,7 +357,7 @@ def download_all(db_path: Path, *, limit: int | None = None, force: bool = False
             url = row["remote_url"]
             if not url:
                 continue
-            if _host_of(url) not in ALLOWED_IMAGE_HOSTS:
+            if not _image_url_allowed(url):
                 refused += 1
                 conn.execute(
                     "UPDATE digimon_image SET download_status='failed' WHERE id=?",
@@ -368,15 +393,21 @@ def download_all(db_path: Path, *, limit: int | None = None, force: bool = False
 
             tmp = local.with_name(f".{local.name}.{secrets.token_hex(4)}.tmp")
             try:
-                result = fetcher.get(url)
+                # Per-hop redirect validation + hard byte cap. FakeFetcher in
+                # tests accepts **kwargs and returns a FetchResult directly.
+                result = fetcher.get(url, allowed_hosts=set(ALLOWED_IMAGE_HOSTS),
+                                     max_redirects=5, max_bytes=MAX_IMAGE_BYTES)
                 if result.status_code != 200:
                     raise OSError(f"HTTP {result.status_code}")
                 if not _content_type_allowed(result.content_type):
                     raise OSError(f"unexpected content type {result.content_type}")
                 if not result.content:
                     raise OSError("empty body")
-                if _image_dimensions(result.content) is None:
-                    raise OSError("unparseable/truncated image")
+                if len(result.content) > MAX_IMAGE_BYTES:
+                    raise OSError(f"image exceeds {MAX_IMAGE_BYTES} bytes")
+                dims = _image_dimensions(result.content)
+                if not _dimensions_plausible(dims):
+                    raise OSError("unparseable/truncated or implausible-dimension image")
                 tmp.write_bytes(result.content)
                 os.replace(tmp, local)
                 conn.execute(

@@ -10,7 +10,10 @@ Design decisions (per product spec docs/product-spec.md):
 """
 from __future__ import annotations
 
-import shutil
+import hashlib
+import json
+import os
+import secrets
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +27,32 @@ from pathlib import Path
 # destroy data — an old DB is upgraded in place, so existing rows survive.
 # ---------------------------------------------------------------------------
 SCHEMA_VERSION = 9
+
+
+class SchemaError(RuntimeError):
+    """Raised when a database cannot be safely inspected, backed up or migrated."""
+
+
+# Tables that make a schema-v{SCHEMA_VERSION} database publishable/restorable.
+_REQUIRED_CURRENT_TABLES = frozenset({
+    "digimon", "digimon_alias", "digimon_image", "digimon_relation", "digimon_skill",
+    "evolution_edge", "data_conflict", "manual_review_queue", "provenance",
+    "snapshot", "source_sync", "sync_run", "field_coverage", "game",
+    "game_digimon_stats", "game_skill",
+})
+_CORE_COLUMNS = {
+    "digimon": {"id", "canonical_slug", "name_en", "name_zh_cn", "name_ja", "level", "attribute"},
+    "evolution_edge": {"id", "from_digimon_id", "to_digimon_id", "evolution_type", "source"},
+    "snapshot": {"id", "snapshot_date", "official_count", "extended_count", "total_count"},
+    "manual_review_queue": {"id", "entity_type", "reason", "status"},
+}
+# Tables compared row-for-row when validating a consistent backup copy.
+_KEY_BACKUP_TABLES = (
+    "digimon", "digimon_alias", "digimon_image", "digimon_relation", "digimon_skill",
+    "evolution_edge", "data_conflict", "manual_review_queue", "provenance",
+    "snapshot", "source_sync", "sync_run", "field_coverage", "game",
+    "game_digimon_stats", "game_skill",
+)
 
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
@@ -317,6 +346,7 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
 
 
 def _apply_migrations(conn: sqlite3.Connection) -> None:
+    """Run pending migrations inside the caller's transaction (no commit here)."""
     ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
     for v in range(ver + 1, SCHEMA_VERSION + 1):
         mig = MIGRATIONS.get(v)
@@ -699,25 +729,345 @@ SCHEMA_DDL: list[str] = [
 ]
 
 
-def create_schema(conn: sqlite3.Connection, *, backup_on_migration: bool = True) -> None:
-    """Create the base tables (if missing) and apply any pending migrations.
+def _schema_tables(conn: sqlite3.Connection) -> list[str]:
+    return sorted(
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    )
 
-    Migrations run from the DB's current `PRAGMA user_version` up to
-    SCHEMA_VERSION. Existing databases are upgraded in place without data loss;
-    a fresh database runs every migration (each is a no-op on a new schema).
 
-    When a POPULATED database has pending migrations, a copy of the file is
-    taken aside first (``<db>.pre-migrate-v<oldver>.sqlite``) so a botched
-    upgrade never destroys the old data (P1-03). ``backup_on_migration=False``
-    is for paths that intentionally skip this (tests that construct old DBs).
+def _db_file_path(conn: sqlite3.Connection) -> Path | None:
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        try:
+            name, file = row[1], row[2]
+        except (IndexError, KeyError):
+            continue
+        if name == "main" and file and str(file) != ":memory:":
+            return Path(file)
+    return None
+
+
+def _split_sql_script(script: str) -> list[str]:
+    """Split a SQL script into complete statements without executescript().
+
+    ``Connection.executescript`` implicitly COMMITs before running, so it cannot
+    participate in an atomic migration transaction. ``sqlite3.complete_statement``
+    understands nested/trigger bodies and lets us execute each statement inside
+    one explicit BEGIN IMMEDIATE ... COMMIT block.
     """
-    for ddl in SCHEMA_DDL:
-        conn.executescript(ddl)
+    statements: list[str] = []
+    buf = ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            stmt = buf.strip()
+            if stmt:
+                statements.append(stmt)
+            buf = ""
+    if buf.strip():
+        statements.append(buf.strip())
+    return statements
+
+
+def _schema_digest(conn: sqlite3.Connection) -> str:
+    rows = conn.execute(
+        """SELECT type, name, tbl_name, COALESCE(sql, '')
+           FROM sqlite_master
+           WHERE name NOT LIKE 'sqlite_%'
+           ORDER BY type, name"""
+    ).fetchall()
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(("|".join(str(x) for x in tuple(r)) + "\n").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _table_fingerprint(conn: sqlite3.Connection, table: str) -> dict:
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    rows = conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+    h = hashlib.sha256()
+    h.update(json.dumps(cols).encode("utf-8"))
+    for row in rows:
+        h.update(json.dumps([row[c] for c in cols] if isinstance(row, sqlite3.Row)
+                            else list(row), default=str, ensure_ascii=False).encode("utf-8"))
+        h.update(b"\n")
+    return {"columns": cols, "rows": len(rows), "sha256": h.hexdigest()}
+
+
+def _snapshot_facts(conn: sqlite3.Connection) -> dict:
+    """Identity of a database before migration/backup: version, schema, key rows."""
+    tables = _schema_tables(conn)
+    key_tables = {}
+    for t in _KEY_BACKUP_TABLES:
+        if t in tables:
+            key_tables[t] = _table_fingerprint(conn, t)
+    return {
+        "user_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
+        "tables": tables,
+        "schema_digest": _schema_digest(conn),
+        "key_tables": key_tables,
+        "integrity": _physical_ok(conn),
+    }
+
+
+def _physical_ok(conn: sqlite3.Connection) -> bool:
+    try:
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if not (len(rows) == 1 and rows[0][0] == "ok"):
+            return False
+        return not conn.execute("PRAGMA foreign_key_check").fetchall()
+    except sqlite3.Error:
+        return False
+
+
+def _sidecar_state(path: Path) -> dict:
+    out = {}
+    for suffix in ("-wal", "-shm", "-journal"):
+        p = Path(str(path) + suffix)
+        out[suffix] = p.stat().st_size if p.exists() else None
+    return out
+
+
+def _validate_backup_copy(path: Path, facts: dict) -> None:
+    """Raise SchemaError unless `path` is a complete, identical, consistent copy."""
+    if not Path(path).is_file() or Path(path).stat().st_size < 16:
+        raise SchemaError(f"backup copy is missing or empty: {path}")
+    probe_facts = None
+    try:
+        conn = connect_readonly(path, immutable=True)
+        try:
+            if not _physical_ok(conn):
+                raise SchemaError(f"backup copy failed integrity/foreign-key checks: {path}")
+            probe_facts = _snapshot_facts(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise SchemaError(f"backup copy is unreadable: {path}: {exc}") from exc
+    if probe_facts is None:
+        raise SchemaError(f"backup copy could not be inspected: {path}")
+    if probe_facts["user_version"] != facts["user_version"]:
+        raise SchemaError(
+            f"backup copy schema version {probe_facts['user_version']} != source "
+            f"{facts['user_version']}: {path}"
+        )
+    if probe_facts["schema_digest"] != facts["schema_digest"]:
+        raise SchemaError(f"backup copy schema structure differs from source: {path}")
+    for table, fp in facts["key_tables"].items():
+        got = probe_facts["key_tables"].get(table)
+        if got is None:
+            raise SchemaError(f"backup copy is missing table {table}: {path}")
+        if got["rows"] != fp["rows"] or got["sha256"] != fp["sha256"]:
+            raise SchemaError(
+                f"backup copy content mismatch for {table} "
+                f"(source {fp['rows']} rows, backup {got['rows']} rows): {path}"
+            )
+
+
+def _backup_pre_migration(conn: sqlite3.Connection, ver: int | None = None) -> Path | None:
+    """Take a verified, consistent pre-migration snapshot via SQLite's backup API.
+
+    Uses ``sqlite3.Connection.backup`` (consistent snapshot including committed
+    WAL frames) into a private temp file, validates integrity, foreign keys,
+    schema version/structure and key-table content against the source, then
+    atomically promotes it to ``<db>.pre-migrate-v<ver>.sqlite``. Any failure,
+    lock conflict or existing unverifiable backup aborts the migration; WAL/SHM
+    sidecars are never deleted here.
+    """
+    path = _db_file_path(conn)
+    if path is None:
+        return None
+    if conn.row_factory is not sqlite3.Row:
+        conn.row_factory = sqlite3.Row
+    if conn.in_transaction:
+        conn.commit()
+    if ver is None:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    try:
+        facts = _snapshot_facts(conn)
+    except sqlite3.Error as exc:
+        raise SchemaError(f"cannot inspect database before migration: {exc}") from exc
+    if facts["user_version"] != ver:
+        raise SchemaError(
+            f"schema version changed during backup preparation ({ver} -> {facts['user_version']})"
+        )
+    if not facts["integrity"]:
+        raise SchemaError("source database failed integrity/foreign-key check before migration")
+    if "digimon" not in facts["key_tables"]:
+        raise SchemaError("source database has no digimon table; refusing migration backup")
+    backup = path.with_name(f"{path.name}.pre-migrate-v{ver}.sqlite")
+    if backup.exists():
+        try:
+            _validate_backup_copy(backup, facts)
+        except SchemaError as exc:
+            raise SchemaError(
+                f"existing pre-migration backup is not a verified copy of this database: {exc}"
+            ) from exc
+        return backup
+    tmp = backup.with_name(f".{backup.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}")
+    dest = None
+    try:
+        try:
+            dest = sqlite3.connect(str(tmp))
+            dest.execute("PRAGMA busy_timeout = 5000")
+            prev_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout = 1500")
+            try:
+                conn.backup(dest, pages=-1, sleep=0.05)
+                dest.commit()
+            finally:
+                try:
+                    conn.execute(f"PRAGMA busy_timeout = {int(prev_timeout)}")
+                except sqlite3.Error:
+                    pass
+        except sqlite3.Error as exc:
+            raise SchemaError(
+                f"pre-migration backup via SQLite backup API failed (locked/busy/IO): {exc}"
+            ) from exc
+        finally:
+            if dest is not None:
+                dest.close()
+        _validate_backup_copy(tmp, facts)
+        try:
+            after = _snapshot_facts(conn)
+        except sqlite3.Error as exc:
+            raise SchemaError(f"cannot re-verify source database after backup: {exc}") from exc
+        if (after["user_version"], after["schema_digest"], after["key_tables"]) != (
+            facts["user_version"], facts["schema_digest"], facts["key_tables"]
+        ):
+            raise SchemaError("source database changed while the backup was being taken")
+        os.replace(tmp, backup)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+def _interrupted_v6_status(conn: sqlite3.Connection, ver: int, tables: list[str]) -> str:
+    """Classify a legacy interrupted v6 migration (source_sync_old present).
+
+    Returns 'none' or 'recoverable'. Any ambiguous state raises SchemaError; we
+    never drop source_sync_old or pretend the migration completed.
+    """
+    if "source_sync_old" not in tables:
+        return "none"
+    if ver >= 6:
+        raise SchemaError(
+            "database has leftover source_sync_old at schema version "
+            f"{ver}; manual inspection required (refusing to drop it)"
+        )
+    old_cols = {r[1] for r in conn.execute("PRAGMA table_info(source_sync_old)").fetchall()}
+    if "source" not in old_cols:
+        raise SchemaError("source_sync_old has no source column; refusing to guess")
+    if "source_sync" in tables:
+        try:
+            n_new = int(conn.execute("SELECT COUNT(*) FROM source_sync").fetchone()[0])
+        except sqlite3.Error as exc:
+            raise SchemaError(f"cannot inspect source_sync during recovery: {exc}") from exc
+        if n_new > 0:
+            raise SchemaError(
+                "database has rows in both source_sync and source_sync_old; "
+                "interrupted v6 migration is ambiguous — manual recovery required"
+            )
+    return "recoverable"
+
+
+def _recover_interrupted_v6(conn: sqlite3.Connection) -> None:
+    """Restore source_sync from source_sync_old inside the migration transaction."""
+    tables = _schema_tables(conn)
+    if "source_sync_old" not in tables:
+        return
+    if "source_sync" in tables:
+        # _interrupted_v6_status proved it has 0 rows
+        conn.execute("DROP TABLE source_sync")
+    conn.execute("ALTER TABLE source_sync_old RENAME TO source_sync")
+
+
+def _verify_current_schema_in_txn(conn: sqlite3.Connection) -> None:
     ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    if backup_on_migration and ver < SCHEMA_VERSION and _db_has_data(conn):
-        _backup_pre_migration(conn)
-    _apply_migrations(conn)
-    conn.commit()
+    if ver != SCHEMA_VERSION:
+        raise SchemaError(f"migration ended at schema version {ver}, expected {SCHEMA_VERSION}")
+    tables = set(_schema_tables(conn))
+    missing = _REQUIRED_CURRENT_TABLES - tables
+    if missing:
+        raise SchemaError(f"schema is incomplete after migration; missing tables: {sorted(missing)}")
+    for table, required_cols in _CORE_COLUMNS.items():
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        missing_cols = required_cols - cols
+        if missing_cols:
+            raise SchemaError(f"table {table} is missing columns after migration: {sorted(missing_cols)}")
+    if "source_sync_old" in tables:
+        raise SchemaError("source_sync_old still present after migration")
+
+
+def _pre_ddl_state(conn: sqlite3.Connection) -> tuple[int, list[str]]:
+    ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    tables = _schema_tables(conn)
+    if ver > SCHEMA_VERSION:
+        raise SchemaError(
+            f"database schema version {ver} is newer than supported {SCHEMA_VERSION}; refusing"
+        )
+    if tables and "digimon" not in tables:
+        raise SchemaError("existing database has an unrecognized schema (no digimon table); refusing")
+    if not tables and ver != 0:
+        raise SchemaError(f"schema-empty database reports version {ver}; refusing")
+    return ver, tables
+
+
+def create_schema(conn: sqlite3.Connection, *, backup_on_migration: bool = True) -> None:
+    """Create the base schema for a fresh DB or migrate an existing one atomically.
+
+    Safety properties (Helium P0):
+    - version and existing structure are inspected BEFORE any DDL;
+    - a future ``user_version`` (> SCHEMA_VERSION) is refused without touching
+      the file or sidecars; schema-empty/unrecognized databases are refused;
+    - pending migrations of an existing DB are preceded by a verified consistent
+      backup via sqlite3.Connection.backup (failure aborts migration);
+    - DDL + migrations + user_version advance run inside ONE explicit
+      transaction, so any failure rolls back the original schema, rows and
+      version (no orphan source_sync_old, no stray enum/version bump);
+    - an interrupted legacy v6 (source_sync_old with an empty source_sync) is
+      recovered only when the evidence is unambiguous, otherwise refused.
+    """
+    if conn.row_factory is not sqlite3.Row:
+        conn.row_factory = sqlite3.Row
+    try:
+        ver, tables = _pre_ddl_state(conn)
+    except sqlite3.Error as exc:
+        raise SchemaError(f"cannot inspect database before schema setup: {exc}") from exc
+    interrupted = _interrupted_v6_status(conn, ver, tables)
+    existing_schema = bool(tables)
+    if existing_schema and ver < SCHEMA_VERSION and backup_on_migration:
+        _backup_pre_migration(conn, ver)
+    if conn.in_transaction:
+        conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.Error as exc:
+        raise SchemaError(f"cannot start schema transaction: {exc}") from exc
+    try:
+        if interrupted == "recoverable":
+            _recover_interrupted_v6(conn)
+        for ddl in SCHEMA_DDL:
+            for stmt in _split_sql_script(ddl):
+                conn.execute(stmt)
+        _apply_migrations(conn)
+        _verify_current_schema_in_txn(conn)
+        conn.commit()
+    except BaseException as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        if isinstance(exc, SchemaError):
+            raise
+        if isinstance(exc, sqlite3.Error):
+            raise SchemaError(f"schema setup/migration failed; rolled back: {exc}") from exc
+        raise
 
 
 def _db_has_data(conn: sqlite3.Connection) -> bool:
@@ -727,35 +1077,22 @@ def _db_has_data(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def _backup_pre_migration(conn: sqlite3.Connection) -> None:
-    """Copy the DB file aside before an in-place migration (P1-03).
-
-    Only meaningful for a populated legacy DB; a fresh candidate has nothing to
-    lose, and repeated opens with the same starting version never duplicate the
-    sidecar.
-    """
-    row = conn.execute("PRAGMA database_list").fetchone()
-    path = Path(row[2]) if row else None
-    if not path or not path.exists():
-        return
-    ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    backup = path.with_name(f"{path.name}.pre-migrate-v{ver}.sqlite")
-    if backup.exists():
-        return
-    try:
-        shutil.copy2(path, backup)
-    except OSError:
-        pass
-
-
-def readonly_uri(db_path: str | Path) -> str:
+def readonly_uri(db_path: str | Path, *, immutable: bool = False) -> str:
     """Percent-encoded SQLite read-only URI for any path.
 
     Hand-built ``f"file:{path}?mode=ro"`` breaks on '#' (fragment), '?' (query),
     '%' (escape) and spaces; ``Path.as_uri()`` percent-encodes the path properly
-    (``file:///D:/dir%20x/a%23b.sqlite``).
+    (``file:///D:/dir%20x/a%23b.sqlite``). ``immutable=True`` opens without
+    creating/updating -wal/-shm sidecars (only sound when no uncheckpointed WAL
+    exists).
     """
-    return Path(db_path).resolve().as_uri() + "?mode=ro"
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    return uri + "&immutable=1" if immutable else uri
+
+
+def write_uri(db_path: str | Path) -> str:
+    """Percent-encoded SQLite read-write URI that NEVER creates a missing file."""
+    return Path(db_path).resolve().as_uri() + "?mode=rw"
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
@@ -769,9 +1106,9 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
+def connect_readonly(db_path: str | Path, *, immutable: bool = False) -> sqlite3.Connection:
     """Open a SQLite connection in read-only mode (for the API)."""
-    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path, immutable=immutable), uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     return conn
@@ -842,20 +1179,104 @@ def cleanup_sidecars(path: str | Path) -> None:
             pass
 
 
-def verify_integrity(db_path: str | Path) -> bool:
-    """True when `db_path` is a self-consistent, readable SQLite database.
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
-    Runs ``PRAGMA integrity_check`` (guards a candidate before it replaces the
-    live DB — a corrupt candidate must never become the published database,
-    S0-1) and also serves the backup/restore flow's validation step.
+
+def _has_unhandled_sidecars(path: Path) -> bool:
+    """True when WAL/journal sidecars make a consistent read unprovable."""
+    journal = Path(str(path) + "-journal")
+    wal = Path(str(path) + "-wal")
+    return journal.exists() or (wal.exists() and wal.stat().st_size > 0)
+
+
+def verify_integrity(db_path: str | Path) -> bool:
+    """Physical SQLite integrity only (non-empty, real SQLite file, integrity_check).
+
+    A zero-byte file is NOT a valid database (SQLite itself treats it as an
+    empty DB and ``integrity_check`` returns ok) — reject it here. Unhandled
+    WAL/journal sidecars mean the main file alone is not provably consistent.
     """
+    p = Path(db_path)
     try:
-        conn = connect_readonly(db_path)
-    except sqlite3.Error:
+        if not p.is_file() or p.stat().st_size < 16:
+            return False
+        with p.open("rb") as fh:
+            if fh.read(16) != _SQLITE_HEADER:
+                return False
+        if _has_unhandled_sidecars(p):
+            return False
+        conn = connect_readonly(p, immutable=True)
+    except (OSError, sqlite3.Error):
         return False
     try:
         rows = conn.execute("PRAGMA integrity_check").fetchall()
         return len(rows) == 1 and rows[0][0] == "ok"
+    except sqlite3.Error:
+        return False
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def verify_schema_compatible(db_path: str | Path) -> bool:
+    """True when the DB is either a fresh/empty DB or a migratable DigiDex schema."""
+    p = Path(db_path)
+    if not p.is_file() or not verify_integrity(p):
+        return False
+    try:
+        conn = connect_readonly(p, immutable=True)
+        try:
+            ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            tables = _schema_tables(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    if ver > SCHEMA_VERSION:
+        return False
+    if not tables:
+        return ver == 0
+    return "digimon" in tables and ver >= 0
+
+
+def verify_publishable_database(db_path: str | Path, *, require_business_rows: bool = True) -> bool:
+    """Gate before a database may be published/restored as the live dataset.
+
+    Combines physical integrity, current schema version/structure, empty
+    ``foreign_key_check`` and (by default) non-empty business data (digimon +
+    snapshot rows). A legal schema-valid empty business DB is not deleted; use
+    ``require_business_rows=False`` for backup validation of such a DB.
+    """
+    p = Path(db_path)
+    if not verify_integrity(p):
+        return False
+    if any(Path(str(p) + s).exists() for s in ("-wal", "-shm", "-journal")):
+        return False
+    try:
+        conn = connect_readonly(p, immutable=True)
+    except sqlite3.Error:
+        return False
+    try:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if ver != SCHEMA_VERSION:
+            return False
+        tables = set(_schema_tables(conn))
+        if not _REQUIRED_CURRENT_TABLES <= tables:
+            return False
+        for table, required_cols in _CORE_COLUMNS.items():
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not required_cols <= cols:
+                return False
+        if conn.execute("PRAGMA foreign_key_check").fetchall():
+            return False
+        if require_business_rows:
+            if int(conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]) < 1:
+                return False
+            if conn.execute("SELECT COUNT(*) FROM snapshot").fetchone()[0] < 1:
+                return False
+        return True
     except sqlite3.Error:
         return False
     finally:
