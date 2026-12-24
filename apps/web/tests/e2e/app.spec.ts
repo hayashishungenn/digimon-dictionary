@@ -400,3 +400,53 @@ test('review queue has no horizontal overflow on a narrow screen', async ({ page
 	);
 	expect(overflow).toBe(false);
 });
+
+
+test('stale search responses cannot overwrite newer results', async ({ page }) => {
+	// D3: a slow first query resolving after a newer query must be dropped
+	// (request sequence token), so the grid always reflects the latest keyword.
+	let calls = 0;
+	await page.route('**/api/search**', async (route) => {
+		calls += 1;
+		if (calls === 1) await new Promise((resolve) => setTimeout(resolve, 800));
+		await route.continue();
+	});
+	await page.goto('/');
+	await expect(page.locator('[data-testid="digimon-card"]').first()).toBeVisible();
+	calls = 0;
+	const box = page.getByRole('textbox', { name: '搜索数码兽' });
+	await box.fill('亚古兽');
+	await page.waitForTimeout(320); // first (slow) request is now in flight
+	await box.fill('Greymon');
+	await expect(page.locator('[data-testid="digimon-card"] a.card-link').first())
+		.toHaveAttribute('href', '/digimon/greymon');
+	await page.waitForTimeout(1000); // the slow first response arrives now — dropped
+	await expect(page.locator('[data-testid="digimon-card"] a.card-link').first())
+		.toHaveAttribute('href', '/digimon/greymon');
+	expect(calls).toBeGreaterThanOrEqual(2);
+});
+
+test('review queue debounces keyword input (no per-keystroke request storm)', async ({ page }) => {
+	// D3: typing a keyword debounces into at most a couple of list/stats loads,
+	// never one full load per keystroke (the old $effect re-ran on every input).
+	const listRequests: string[] = [];
+	const statsRequests: string[] = [];
+	page.on('request', (request) => {
+		const url = request.url();
+		if (/\/api\/review\?/.test(url)) listRequests.push(url);
+		if (/\/api\/review\/stats/.test(url)) statsRequests.push(url);
+	});
+	await page.goto('/review');
+	await expect(page.getByRole('heading', { name: '人工复核队列' })).toBeVisible();
+	await page.waitForTimeout(300);
+	listRequests.length = 0;
+	statsRequests.length = 0;
+
+	await page.getByLabel('复核关键词').click();
+	await page.keyboard.type('agumon', { delay: 40 });
+	await page.waitForTimeout(800);
+	expect(listRequests.length).toBeGreaterThanOrEqual(1);
+	expect(listRequests.length).toBeLessThanOrEqual(3);
+	expect(listRequests.at(-1)).toContain('q=agumon');
+	expect(statsRequests.length).toBeLessThanOrEqual(listRequests.length + 1);
+});

@@ -121,33 +121,104 @@ def test_group_page(client):
     assert body["count"] >= 1
 
 
+def _image_expectation(conn, slug: str, kind: str) -> tuple[str, dict | None]:
+    """Derive the real image contract for `slug`/`kind` from the DB state.
+
+    The API serves a cached file (200) when one exists under the cache root,
+    otherwise redirects to the recorded source URL (307, a legal source link)
+    — with ``no-store`` unless the row carries a confirmed license — and 404s
+    when the entity has neither. Tests must assert this contract, never assume
+    an image was downloaded (the real DB's image stage is skipped/pending).
+    """
+    from pipeline.core.images import image_cache_root, resolve_cached_path
+
+    row = conn.execute(
+        """SELECT remote_url, local_path, license_note, download_status
+           FROM digimon_image WHERE digimon_id=? AND image_type=?
+           ORDER BY id LIMIT 1""",
+        [int(conn.execute("SELECT id FROM digimon WHERE canonical_slug=?", [slug]).fetchone()[0]), kind],
+    ).fetchone()
+    if row is None and kind == "thumbnail":
+        row = conn.execute(
+            """SELECT remote_url, local_path, license_note, download_status
+               FROM digimon_image WHERE digimon_id=? AND image_type='main_image'
+               ORDER BY id LIMIT 1""",
+            [int(conn.execute("SELECT id FROM digimon WHERE canonical_slug=?", [slug]).fetchone()[0])],
+        ).fetchone()
+    if row is not None and row["local_path"]:
+        path = resolve_cached_path(image_cache_root(REAL_DB), row["local_path"])
+        if path is not None and path.is_file():
+            return "cached", dict(row)
+    if row is not None and row["remote_url"]:
+        return "remote", dict(row)
+    return "absent", None
+
+
 def test_images_served_or_absent(client):
-    """P0-3: every real digimon resolves an image to either a cached file, a
-    redirect to the source, or an explicit 404 (placeholder) — never a crash."""
-    # agumon has a cached main image + thumbnail
-    r = client.get("/api/images/agumon/thumbnail")
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("image/")
-    # invalid kind rejected
-    assert client.get("/api/images/agumon/bogus").status_code == 400
-    # unknown slug 404
-    assert client.get("/api/images/not-a-digimon/main_image").status_code == 404
-    # any entity without a main image resolves to an explicit 404
+    """P0-3 / D1: every real digimon resolves an image to either a cached file
+    (200), a redirect to the recorded source URL (307 — never a dead local
+    path), or an explicit 404 (placeholder) — derived from the actual DB rows,
+    without downloading unlicensed art."""
     import sqlite3
 
     conn = sqlite3.connect(f"file:{REAL_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
-    noimg = conn.execute(
-        "SELECT canonical_slug FROM digimon WHERE main_image IS NULL OR TRIM(main_image)='' LIMIT 1"
-    ).fetchone()
-    conn.close()
-    if noimg is not None:
-        r = client.get(f"/api/images/{noimg['canonical_slug']}/main_image")
-        assert r.status_code in (404, 200, 302, 307)  # served, redirect, or placeholder-404
-    # list items carry a servable thumbnail contract
-    items = _expect(client.get("/api/digimon", params={"limit": 3}))["items"]
-    for it in items:
-        assert "thumbnail" in it
+    try:
+        # agumon has a recorded main image; its kind may be cached or remote
+        # depending on whether the (opt-in) image stage has run.
+        agumon_main = conn.execute(
+            "SELECT id FROM digimon_image WHERE digimon_id=("
+            "SELECT id FROM digimon WHERE canonical_slug='agumon') "
+            "AND image_type='main_image' LIMIT 1"
+        ).fetchone()
+        assert agumon_main is not None
+
+        for kind in ("thumbnail", "main_image"):
+            expectation, row = _image_expectation(conn, "agumon", kind)
+            r = client.get(f"/api/images/agumon/{kind}", follow_redirects=False)
+            if expectation == "cached":
+                assert r.status_code == 200, (kind, r.status_code)
+                assert r.headers["content-type"].startswith("image/")
+            elif expectation == "remote":
+                assert r.status_code in (302, 307), (kind, r.status_code, r.text[:200])
+                assert r.headers["location"] == row["remote_url"], kind
+                note = (row.get("license_note") or "").strip().lower()
+                confirmed = bool(note) and note not in ("unknown", "unverified", "none")
+                expected_cc = "private, max-age=86400" if confirmed else "no-store"
+                assert r.headers.get("cache-control") == expected_cc, (kind, note)
+            else:
+                assert r.status_code == 404, kind
+
+        # invalid kind rejected
+        assert client.get("/api/images/agumon/bogus").status_code == 400
+        # unknown slug 404
+        assert client.get("/api/images/not-a-digimon/main_image").status_code == 404
+
+        # any entity with neither a recorded image nor an image row is an
+        # explicit 404 (placeholder), never a crash
+        noimg = conn.execute(
+            """SELECT d.canonical_slug FROM digimon d
+               WHERE (d.main_image IS NULL OR TRIM(d.main_image)='')
+                 AND NOT EXISTS (SELECT 1 FROM digimon_image i WHERE i.digimon_id = d.id)
+               LIMIT 1"""
+        ).fetchone()
+        if noimg is not None:
+            r = client.get(f"/api/images/{noimg['canonical_slug']}/main_image",
+                           follow_redirects=False)
+            assert r.status_code == 404
+
+        # list items carry a servable thumbnail contract: non-null only when
+        # the DB records a cached thumbnail path, otherwise null -> UI falls
+        # back to the source image then the placeholder.
+        items = _expect(client.get("/api/digimon", params={"limit": 5}))["items"]
+        for it in items:
+            assert "thumbnail" in it
+            db_thumb = conn.execute(
+                "SELECT thumbnail FROM digimon WHERE id=?", [it["id"]]
+            ).fetchone()["thumbnail"]
+            assert it["thumbnail"] == (f"/api/images/{it['id']}/thumbnail" if db_thumb else None)
+    finally:
+        conn.close()
 
 
 def test_first_appearance_date_real(client):

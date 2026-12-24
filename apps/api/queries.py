@@ -109,6 +109,10 @@ def list_digimon(
     }
     order_sql = "ASC" if order.lower() != "desc" else "DESC"
     sort_col = sort_map.get(sort, sort_map["name"])
+    # Deterministic paging: duplicate sort keys (e.g. 3 duplicate name_en in
+    # the real data, or many rows sharing a level) need a stable tie-breaker so
+    # LIMIT/OFFSET pages never repeat or skip a row.
+    order_by = f"{sort_col} {order_sql}" + ("" if sort == "id" else ", d.id ASC")
 
     join_sql = "\n".join(joins)
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
@@ -117,7 +121,7 @@ def list_digimon(
         FROM digimon d
         {join_sql}
         {where_sql}
-        ORDER BY {sort_col} {order_sql}
+        ORDER BY {order_by}
         LIMIT ? OFFSET ?
     """
     rows = conn.execute(sql, [*params, limit, offset]).fetchall()
@@ -531,12 +535,17 @@ def _has_cjk(text: str) -> bool:
     return any("一" <= ch <= "鿿" or "぀" <= ch <= "ヿ" for ch in text)
 
 
-def search_digimon(
+def _has_search_filters(*, level=None, attribute=None, type_name=None, field=None,
+                        group=None, x_antibody=None, official=None) -> bool:
+    return any(v is not None for v in (level, attribute, type_name, field, group,
+                                       x_antibody, official))
+
+
+def _ranked_search_ids(
     conn: sqlite3.Connection,
     query: str,
     *,
-    limit: int = 30,
-    offset: int = 0,
+    window: int,
     level: str | None = None,
     attribute: str | None = None,
     type_name: str | None = None,
@@ -544,34 +553,15 @@ def search_digimon(
     group: str | None = None,
     x_antibody: bool | None = None,
     official: str | None = None,
-) -> list[dict[str, Any]]:
-    """Multilingual search (P3 tiered): exact → alias-exact → trigram → LIKE.
+) -> list[int]:
+    """Ranked, filter-narrowed digimon ids for a keyword query (tiered search).
 
-    Ranking contract is unchanged from the pre-P3 implementation: exact-name
-    hits first, then exact aliases, then substring hits, deduplicated in
-    first-seen order and capped at ``limit``. What changes is statement count:
-
-    - exact name + exact alias collapse into two statements (name UNION via a
-      single query over variants; alias via one ``IN`` query) instead of a
-      per-variant loop;
-    - for queries whose longest variant is >= 3 chars, the trigram FTS table
-      supplies substring candidates in one statement (replacing the two
-      ``%LIKE%`` scans over names and aliases);
-    - short queries (< 3 chars, where trigram cannot tokenize — verified:
-      2-char Latin and 1–2 char CJK return zero trigram hits) keep the LIKE
-      statements as the substring tier.
-
-    FTS failures fall back to the LIKE tier observably (log + LIKE results),
-    never silently. User input is always escaped; ``%``/``_`` never act as
-    wildcards (T5.5).
-
-    P4 pagination/filter superposition (supersedes T5.4): ``offset`` slices
-    the ranked id list, ``total`` comes from :func:`search_count`, and the
-    ``level``/``attribute``/``type_name``/``field``/``group``/``x_antibody``/
-    ``official`` filters narrow the ranked list to the same semantics as
-    :func:`list_digimon`. The keyword-only call (no filters, offset 0) is
-    byte-for-byte the pre-P4 result. Ranking is preserved across pages
-    because filtering happens on the ranked order, not per-tier SQL.
+    Tiering: exact name → exact alias → substring (trigram when any variant is
+    >= 3 chars, else escaped LIKE). Exact tiers collapse into IN statements;
+    substring tiers stop once ``window`` candidates are collected. P4 filters
+    are applied on the ranked order (never per-tier SQL), so pages stay
+    contiguous slices of one ranking. User input is always escaped (``%``/``_``
+    never act as wildcards).
     """
     q = query.strip()
     if not q:
@@ -589,14 +579,6 @@ def search_digimon(
     def add_many(ids) -> None:
         for id_ in ids:
             add(id_)
-
-    # P4: with filters/offset the page is a slice of the filtered ranking, so
-    # tiers must collect offset+limit candidates (and, when filtering, the
-    # whole ranked list is needed to know the true total). Keyword-only
-    # first-page calls keep the pre-P4 window exactly. Must be computed
-    # BEFORE tier 1, which already binds `window` as its LIMIT.
-    paged = offset > 0 or any(v is not None for v in (level, attribute, type_name, field, group, x_antibody, official))
-    window = 100000 if paged else limit
 
     # 1. exact name matches (any language, any variant) rank first — one
     #    statement with the variant set bound per column family.
@@ -627,23 +609,82 @@ def search_digimon(
     if not enough:
         longest = max((len(v) for v in variants), default=0)
         if longest >= 3:
-            _search_via_trigram(conn, variants, add, window)
-            # Alias substring hits are not in the trigram table's aliases
-            # column reach for partial alias text the same way names are —
-            # the trigram table DOES index aliases, so one statement covers
-            # both. If trigram is absent/fails, fall through to LIKE below
-            # only when it added nothing new beyond exact tiers.
-            if len(rows) == 0 or _trigram_unavailable(conn):
+            # Trigram is authoritative when it ran successfully — a successful
+            # empty result is a real miss, not a reason to rescan with LIKE.
+            # LIKE covers only an absent/failed trigram table (legacy DBs).
+            trigram_ok = _search_via_trigram(conn, variants, add, window)
+            if not trigram_ok or _trigram_unavailable(conn):
                 _search_via_like(conn, variants, add, window)
         else:
             _search_via_like(conn, variants, add, window)
 
-    # P2-05: batch the detail lookup with a single WHERE id IN (...) instead of
-    # one query per result (search limit=100 used to run 100 extra queries).
-    ranked = _apply_search_filters(conn, rows, level=level, attribute=attribute,
-                                   type_name=type_name, field=field, group=group,
-                                   x_antibody=x_antibody, official=official)
+    return _apply_search_filters(conn, rows, level=level, attribute=attribute,
+                                 type_name=type_name, field=field, group=group,
+                                 x_antibody=x_antibody, official=official)
+
+
+def search_digimon(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit: int = 30,
+    offset: int = 0,
+    level: str | None = None,
+    attribute: str | None = None,
+    type_name: str | None = None,
+    field: str | None = None,
+    group: str | None = None,
+    x_antibody: bool | None = None,
+    official: str | None = None,
+) -> list[dict[str, Any]]:
+    """Multilingual search (P3 tiered): exact → alias-exact → trigram → LIKE.
+
+    Ranking contract: exact-name hits first, then exact aliases, then substring
+    hits (prefix-of-name matches before other substrings), deduplicated in
+    first-seen order and capped at ``limit``. The keyword-only call (no
+    filters, offset 0) keeps the pre-P4 first-page result; with filters/offset
+    the page is a slice of the filtered ranking (see :func:`search_page`).
+    """
+    q = query.strip()
+    if not q:
+        return []
+    filters = dict(level=level, attribute=attribute, type_name=type_name, field=field,
+                   group=group, x_antibody=x_antibody, official=official)
+    # With filters/offset the page is a slice of the filtered ranking, so the
+    # whole ranking must be collected; keyword-only first pages only need
+    # `limit` candidates.
+    paged = offset > 0 or _has_search_filters(**filters)
+    window = 100000 if paged else limit
+    ranked = _ranked_search_ids(conn, q, window=window, **filters)
+    # P2-05: batch the detail lookup with a single WHERE id IN (...).
     return list_by_ids(conn, ranked[offset:offset + limit])
+
+
+def search_page(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit: int = 30,
+    offset: int = 0,
+    level: str | None = None,
+    attribute: str | None = None,
+    type_name: str | None = None,
+    field: str | None = None,
+    group: str | None = None,
+    x_antibody: bool | None = None,
+    official: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """One ranking pass for the API: ``(page items, total filtered hits)``.
+
+    ``total`` and the page come from the same ranked id list, so they can never
+    disagree, and the detail rows are materialized only for the requested page.
+    """
+    ranked = _ranked_search_ids(
+        conn, query, window=100000, level=level, attribute=attribute,
+        type_name=type_name, field=field, group=group, x_antibody=x_antibody,
+        official=official,
+    )
+    return list_by_ids(conn, ranked[offset:offset + limit]), len(ranked)
 
 
 def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
@@ -695,12 +736,10 @@ def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
 def search_count(conn: sqlite3.Connection, query: str, **filters: Any) -> int:
     """Total ranked hits for a keyword search under the same filters (P4).
 
-    Runs the identical tiering as :func:`search_digimon` with a large window
-    and counts the filtered ranking, so page totals always agree with what
-    paged searches return.
+    Uses the identical tiering as :func:`search_digimon` / :func:`search_page`
+    and counts the filtered ranking without materializing detail rows.
     """
-    ids = search_digimon(conn, query, limit=100000, offset=0, **filters)
-    return len(ids)
+    return len(_ranked_search_ids(conn, query, window=100000, **filters))
 
 
 def _trigram_unavailable(conn: sqlite3.Connection) -> bool:
@@ -709,28 +748,52 @@ def _trigram_unavailable(conn: sqlite3.Connection) -> bool:
     ).fetchone() is None
 
 
-def _search_via_trigram(conn, variants, add, limit) -> None:
+def _search_via_trigram(conn, variants, add, limit) -> bool:
     """Substring candidates from the trigram FTS table (one statement).
 
-    Each variant is matched as a quoted phrase so user punctuation cannot
-    break MATCH syntax; phrases are OR-unioned. Any failure (table absent on
-    a legacy fixture DB, malformed MATCH) logs and leaves the LIKE tier to
-    cover the query.
+    Candidates come from the trigram index in bm25 order, then are re-ranked so
+    substring hits whose name/slug *starts with* the query come first, then
+    word-boundary prefixes, then other substring hits; bm25 order is kept
+    inside each tier. This stops long-alias rows from outranking the canonical
+    prefix entity (e.g. "Wargre" → WarGreymon before VR-WarGrey, "Agum" →
+    Agumon before BushiAgumon). Each variant is matched as a quoted phrase so
+    user punctuation cannot break MATCH syntax; phrases are OR-unioned.
+
+    Returns True when the trigram query executed (even with zero hits), False
+    when the table is absent/failed — the caller then falls back to LIKE.
     """
     terms = " OR ".join('"' + v.replace('"', " ") + '"' for v in variants if v.strip())
     if not terms:
-        return
+        return False
     try:
         rows = conn.execute(
-            """SELECT d.id FROM digimon_fts_trg f JOIN digimon d ON d.id = f.rowid
+            """SELECT d.id, d.canonical_slug, d.name_zh_cn, d.name_en, d.name_ja,
+                      d.name_romanized, d.name_en_dub
+               FROM digimon_fts_trg f JOIN digimon d ON d.id = f.rowid
                WHERE digimon_fts_trg MATCH ? ORDER BY bm25(digimon_fts_trg) LIMIT ?""",
             [terms, limit * 2],
         ).fetchall()
     except sqlite3.OperationalError as exc:
         logger.warning("trigram FTS query failed; falling back to LIKE results: %s", exc)
-        return
-    for r in rows:
+        return False
+    folded = [v.casefold() for v in variants if v.strip()]
+    name_cols = ("canonical_slug", "name_zh_cn", "name_en", "name_ja",
+                 "name_romanized", "name_en_dub")
+    boundary = [re.compile(r"(?:^|[\s\-_:/(（])" + re.escape(v)) for v in folded]
+
+    def _rank(row: sqlite3.Row) -> tuple[int, int]:
+        names = [str(row[c]).casefold() for c in name_cols if row[c]]
+        prefix = [len(n) for n in names if any(n.startswith(v) for v in folded)]
+        if prefix:
+            return (0, min(prefix))  # shortest prefix name first (Agumon before Agumon Expert)
+        word = [len(n) for n in names if any(p.search(n) for p in boundary)]
+        if word:
+            return (1, min(word))
+        return (2, 0)  # other substring hits keep bm25 order
+
+    for r in sorted(rows, key=_rank):  # stable: bm25 order within a tier
         add(r["id"])
+    return True
 
 
 def _search_via_like(conn, variants, add, limit) -> None:

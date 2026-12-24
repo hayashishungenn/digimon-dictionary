@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 from pipeline.core.models import MatchedEntity, SourceDigimon, SourceName
-from pipeline.core.schema import connect, create_schema
+from pipeline.core.schema import SCHEMA_VERSION, connect, create_schema
 from pipeline.merge.store import CanonicalStore
 from pipeline.validation.validator import validate
 from tests.conftest import _mk
@@ -375,3 +375,112 @@ def test_name_verified_updates_on_reupsert(tmp_path):
     )
     _upsert(conn, "agumon", rec2)
     assert conn.execute("SELECT name_zh_cn_verified FROM digimon WHERE canonical_slug='agumon'").fetchone()[0] == 1
+
+
+def test_validate_data_missing_db_creates_no_file(tmp_path, capsys):
+    """A missing --db target fails cleanly (exit 2) and never creates an empty
+    SQLite file as a side effect."""
+    import scripts.validate_data as vd
+
+    missing = tmp_path / "absent.sqlite"
+    assert vd.main(["--db", str(missing), "--reports-dir", str(tmp_path / "reports")]) == 2
+    assert not missing.exists()
+    assert not list(tmp_path.glob("absent.sqlite*"))
+    assert "database not found" in capsys.readouterr().err
+
+
+def test_verify_samples_missing_db_creates_no_file(tmp_path, capsys):
+    import scripts.verify_samples as vs
+
+    missing = tmp_path / "absent.sqlite"
+    assert vs.main(["--db", str(missing), "--n", "1"]) == 2
+    assert not missing.exists()
+    assert not list(tmp_path.glob("absent.sqlite*"))
+    assert "database not found" in capsys.readouterr().err
+
+
+def test_validate_data_refreshes_manifest_report_hash(tmp_path, monkeypatch):
+    """Re-validating the published DB keeps manifest.report_sha256 current so
+    the publish gate does not fail on a changed generated_at alone."""
+    import hashlib
+
+    import scripts.validate_data as vd
+    from pipeline.core.manifest import (
+        build_manifest,
+        consistency_report,
+        manifest_path_for,
+        read_manifest,
+        write_manifest,
+    )
+
+    db = tmp_path / "digidex.sqlite"
+    conn = connect(db)
+    create_schema(conn)
+    _upsert(conn, "agumon", _rec("dapi", "1", "Agumon"))
+    CanonicalStore(conn).rebuild_fts()
+    conn.execute("INSERT INTO snapshot(snapshot_date, official_count, extended_count, total_count) VALUES('2026-01-01',0,1,1)")
+    conn.commit()
+    conn.close()
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "data-quality.json").write_text('{"db_sha256": "old"}', "utf-8")
+    db_sha = hashlib.sha256(db.read_bytes()).hexdigest()
+    mpath = manifest_path_for(db)
+    write_manifest(
+        build_manifest(
+            run_id="r1", snapshot_date="2026-01-01", sources=["dapi"],
+            db_sha256=db_sha, report_sha256="stale", schema_version=SCHEMA_VERSION,
+            image_stage="skipped", is_incremental_baseline=True, state_committed=True,
+        ),
+        mpath,
+    )
+
+    monkeypatch.setattr(vd, "DB_PATH", db)
+    assert vd.main([]) == 0
+    manifest = read_manifest(mpath)
+    new_sha = hashlib.sha256((reports / "data-quality.json").read_bytes()).hexdigest()
+    assert manifest["report_sha256"] == new_sha
+    assert manifest["database_sha256"] == db_sha
+    cons = consistency_report(db)
+    assert cons["database_sha256_matches_db"] is True
+    assert cons["report_sha256_matches_report"] is True
+    assert cons["report_db_sha256_matches_db"] is True
+    assert cons["schema_version_matches_db"] is True
+
+
+def test_validate_data_custom_reports_dir_leaves_manifest(tmp_path, monkeypatch):
+    """A report written elsewhere with --reports-dir never rewrites the manifest."""
+    import hashlib
+
+    import scripts.validate_data as vd
+    from pipeline.core.manifest import (
+        build_manifest,
+        manifest_path_for,
+        read_manifest,
+        write_manifest,
+    )
+
+    db = tmp_path / "digidex.sqlite"
+    conn = connect(db)
+    create_schema(conn)
+    _upsert(conn, "agumon", _rec("dapi", "1", "Agumon"))
+    CanonicalStore(conn).rebuild_fts()
+    conn.execute("INSERT INTO snapshot(snapshot_date, official_count, extended_count, total_count) VALUES('2026-01-01',0,1,1)")
+    conn.commit()
+    conn.close()
+    db_sha = hashlib.sha256(db.read_bytes()).hexdigest()
+    mpath = manifest_path_for(db)
+    write_manifest(
+        build_manifest(
+            run_id="r1", snapshot_date="2026-01-01", sources=["dapi"],
+            db_sha256=db_sha, report_sha256="original", schema_version=SCHEMA_VERSION,
+            image_stage="skipped", is_incremental_baseline=True, state_committed=True,
+        ),
+        mpath,
+    )
+    custom = tmp_path / "custom-reports"
+    monkeypatch.setattr(vd, "DB_PATH", db)
+    assert vd.main(["--reports-dir", str(custom)]) == 0
+    assert (custom / "data-quality.json").exists()
+    assert read_manifest(mpath)["report_sha256"] == "original"
+    assert not (db.parent / "reports" / "data-quality.json").exists()

@@ -19,6 +19,7 @@ import csv
 import json
 import os
 import sqlite3
+import sys
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -214,6 +215,10 @@ def _export_sqlite(out_dir: Path, db_path: Path | None = None) -> None:
 
 def export_dataset(out_dir: Path, formats: list[str], db_path: Path | None = None) -> dict:
     db_path = db_path or DB_PATH
+    if not Path(db_path).exists():
+        # Never create an empty DB file as a side effect of exporting from a
+        # missing path (sqlite3.connect() would silently create one).
+        raise FileNotFoundError(f"database not found: {db_path} (run sync_data.py first)")
     out_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     try:
@@ -234,7 +239,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--formats", default="json,csv,sqlite")
     ap.add_argument("--out", type=Path, default=EXPORTS_DIR)
     args = ap.parse_args(argv)
-    result = export_dataset(args.out, [f.strip() for f in args.formats.split(",")], args.db)
+    try:
+        result = export_dataset(args.out, [f.strip() for f in args.formats.split(",")], args.db)
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(result)
     return 0
 

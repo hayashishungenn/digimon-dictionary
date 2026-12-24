@@ -177,3 +177,45 @@ def test_dry_run_rolls_back(tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM game_digimon_stats").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM evolution_edge").fetchone()[0] == 0
     conn.close()
+
+
+def test_main_refreshes_manifest_and_quality_report(tmp_path):
+    """D2: the CLI re-validates the mutated DB and refreshes the publish
+    manifest hashes so the publish gate keeps describing the live DB."""
+    import hashlib
+
+    from pipeline.core.manifest import (
+        build_manifest,
+        manifest_path_for,
+        read_manifest,
+        write_manifest,
+    )
+    from pipeline.core.schema import SCHEMA_VERSION
+    from scripts import ingest_reverse
+
+    db = tmp_path / "t.sqlite"
+    conn = _mk_db(tmp_path)
+    conn.close()
+    lib = _mk_library(tmp_path)
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    mpath = manifest_path_for(db)
+    write_manifest(
+        build_manifest(
+            run_id="sync-r", snapshot_date="2026-12-23", sources=["dapi"],
+            db_sha256=before, report_sha256="old", schema_version=SCHEMA_VERSION,
+            image_stage="skipped", is_incremental_baseline=True, state_committed=True,
+        ),
+        mpath,
+    )
+    reports = tmp_path / "reports"
+    assert ingest_reverse.main(["--db", str(db), "--library", str(lib)]) == 0
+    after = hashlib.sha256(db.read_bytes()).hexdigest()
+    assert after != before
+    report_path = reports / "data-quality.json"
+    assert report_path.exists()
+    report = json.loads(report_path.read_text("utf-8"))
+    assert report["db_sha256"] == after
+    manifest = read_manifest(mpath)
+    assert manifest["database_sha256"] == after
+    assert manifest["report_sha256"] == hashlib.sha256(report_path.read_bytes()).hexdigest()
+    assert manifest["run_id"] == "sync-r"  # publish identity is preserved

@@ -93,6 +93,7 @@ def run_diagnose_step(name: str, command: list[str], cwd: Path) -> bool:
         "database_sha256_matches_db": consistency.get("database_sha256_matches_db"),
         "report_sha256_matches_report": consistency.get("report_sha256_matches_report"),
         "report_db_sha256_matches_db": consistency.get("report_db_sha256_matches_db"),
+        "schema_version_matches_db": consistency.get("schema_version_matches_db"),
     }
     failures = [key for key, value in required.items() if value is not True]
     image_stage = consistency.get("image_stage")

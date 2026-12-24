@@ -27,6 +27,7 @@ import argparse
 import json
 import random
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -189,6 +190,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--json", dest="json_path", type=Path, default=None)
     args = ap.parse_args(argv)
+
+    if not args.db.is_file():
+        # Never let sqlite3.connect() create an empty database file for a
+        # missing target: fail loudly and leave the filesystem untouched.
+        print(f"error: database not found: {args.db} (run sync_data.py first)",
+              file=sys.stderr)
+        return 2
 
     conn = connect(args.db)
     try:

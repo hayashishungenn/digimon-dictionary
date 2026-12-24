@@ -558,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"database not found: {db} (run sync_data first)", file=sys.stderr)
         return 2
     conn = connect(db)
+    reports_dir = Path(args.reports_dir) if args.reports_dir else (db.parent / "reports")
     try:
         has = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='digimon'"
@@ -569,10 +570,24 @@ def main(argv: list[str] | None = None) -> int:
         if not n:
             print(f"{db} has an empty digimon table (run sync_data first)", file=sys.stderr)
             return 2
-        summary = ingest(conn, lib, dry_run=args.dry_run,
-                         reports_dir=Path(args.reports_dir) if args.reports_dir else None)
+        summary = ingest(conn, lib, dry_run=args.dry_run, reports_dir=reports_dir)
     finally:
         conn.close()
+    if not args.dry_run:
+        # The reverse ingest mutates a PUBLISHED database outside sync_data's
+        # publish gate. Re-validate the mutated DB and refresh the publish
+        # manifest hashes (db + report) so diagnose / self_check --gate publish
+        # keep describing the actual live snapshot instead of the pre-ingest one.
+        try:
+            from pipeline.core.manifest import stamp_db_hash
+            from pipeline.validation.validator import run_and_write
+
+            run_and_write(db, reports_dir=reports_dir)
+            stamp_db_hash(db)
+        except (OSError, ValueError) as exc:
+            print(f"error: reverse ingest committed but quality report/manifest refresh "
+                  f"failed: {exc}", file=sys.stderr)
+            return 1
     tot = summary.get("totals", {})
     print(json.dumps({"totals": tot, "dry_run": args.dry_run}, ensure_ascii=False))
     return 0

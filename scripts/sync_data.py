@@ -32,7 +32,7 @@ from pathlib import Path
 
 from pipeline.core.config import DB_PATH, REPORTS_DIR
 from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
-from pipeline.core.manifest import build_manifest, manifest_path_for, write_manifest
+from pipeline.core.manifest import build_manifest, manifest_path_for, read_manifest, write_manifest
 from pipeline.core.request import Fetcher
 from pipeline.core.schema import (
     SCHEMA_VERSION,
@@ -415,14 +415,9 @@ def _build_db(conn: sqlite3.Connection, records_by_source: dict[str, list],
 
     for item in matcher.review_queue:
         store.queue_review("digimon", None, item["reason"], item)
-    # entities created from ambiguous names are never silently confirmed
-    for slug, entity in matcher.entities.items():
-        if entity.needs_review:
-            store.queue_review(
-                "digimon", None, entity.review_reason or "needs review",
-                {"canonical_slug": slug,
-                 "record_sources": [r.source for r in entity.records if r]},
-            )
+    # Ambiguous records are quarantined by Matcher (never in entities), so
+    # there is no needs_review entity to re-queue here; the review_queue
+    # items above carry the fingerprint that suppresses regeneration.
     store.commit()
 
     store.rebuild_fts()
@@ -468,22 +463,43 @@ def _preserve_review_history(db_path: Path, conn: sqlite3.Connection) -> None:
             cols.append("note")
         if "run_id" in old_cols:
             cols.append("run_id")
+        # P1 fingerprint: carry it so a wontfix/resolved item keeps suppressing
+        # regeneration of the same problem in the candidate (the partial unique
+        # index + INSERT OR IGNORE below handle the collision).
+        if "fingerprint" in old_cols:
+            cols.append("fingerprint")
         sel = ", ".join(cols)
         rows = old.execute(
             f"""SELECT {sel} FROM manual_review_queue
                 WHERE status IN ('resolved','wontfix')"""
         ).fetchall()
         copied = 0
+        replaced_open = 0
         for r in rows:
+            fp = r["fingerprint"] if "fingerprint" in cols else None
+            if fp:
+                # The candidate rebuild re-queues the same problem as an open
+                # row with the same stable fingerprint. Replace that regenerated
+                # open row with the human-resolved record; otherwise INSERT OR
+                # IGNORE silently drops the decision (fingerprint unique index)
+                # and the item reopens without its note.
+                cur = conn.execute(
+                    "DELETE FROM manual_review_queue WHERE fingerprint=? AND status='open'",
+                    [fp],
+                )
+                replaced_open += cur.rowcount
             cur = conn.execute(
                 f"""INSERT OR IGNORE INTO manual_review_queue({sel})
                     VALUES({','.join('?' * len(cols))})""",
                 [r[c] for c in cols],
             )
             copied += cur.rowcount
-        if copied:
+        if copied or replaced_open:
             conn.commit()
-            logger.info("preserved %d resolved/wontfix review items", copied)
+            logger.info(
+                "preserved %d resolved/wontfix review items (%d regenerated open rows replaced)",
+                copied, replaced_open,
+            )
     finally:
         old.close()
 
@@ -771,12 +787,180 @@ def _mark_state_committed(db_path: Path, state: SyncState) -> bool:
     return True
 
 
+def _recover_uncommitted_publish(db_path: Path, state: SyncState,
+                                 reports_dir: Path) -> int | None:
+    """Reconcile a publish whose draft manifest still says state_committed=false.
+
+    The manifest beside the target database is the durable split record, so it
+    is honoured even when `.sync_state.json` still carries an older run's
+    sources/hashes (a failed ``state.save()`` leaves the previous state file
+    intact). Recovery proceeds only after verifying the manifest against the
+    database's current run: same run id, complete ``ok`` status, matching
+    source set, matching snapshot date, matching database/report digests. Then
+    the reconciled state is saved first and the same manifest is rewritten as
+    committed and an incremental baseline, preserving its image_stage. Any
+    mismatch or partial run refuses (returns 1) and leaves state, manifest and
+    database untouched.
+
+    Returns 1 when the run must stop; None to continue (recovered, or nothing
+    to recover for this database).
+    """
+    mpath = manifest_path_for(db_path)
+    manifest = read_manifest(mpath)
+    if not isinstance(manifest, dict) or manifest.get("state_committed") is not False:
+        return None  # no manifest (legacy/backfill paths) or already committed
+    if not db_path.exists():
+        logger.error(
+            "publish manifest at %s records state_committed=false but the "
+            "database %s is missing; refusing to guess", mpath, db_path,
+        )
+        return 1
+    expected_run = manifest.get("run_id")
+    if not expected_run:
+        logger.error(
+            "publish manifest at %s records state_committed=false without a "
+            "run_id; manual inspection required", mpath,
+        )
+        return 1
+    try:
+        conn = connect_readonly(db_path)
+    except sqlite3.Error as exc:
+        logger.error("recovery: cannot open %s read-only: %s", db_path, exc)
+        return 1
+    try:
+        latest = conn.execute(
+            """SELECT run_id, status, sources, snapshot_date FROM sync_run
+               ORDER BY run_id DESC LIMIT 1"""
+        ).fetchone()
+        run_rows = conn.execute(
+            """SELECT source, status FROM source_sync WHERE run_id = ?""",
+            [expected_run],
+        ).fetchall()
+    except sqlite3.Error as exc:
+        logger.error("recovery: cannot read sync history from %s: %s", db_path, exc)
+        return 1
+    finally:
+        conn.close()
+    if latest is None or latest["run_id"] != expected_run:
+        logger.error(
+            "publish manifest run_id=%s does not match the database's latest "
+            "run %s; refusing to reconcile (state and manifest unchanged)",
+            expected_run, latest["run_id"] if latest is not None else None,
+        )
+        return 1
+    if latest["status"] != "ok":
+        logger.error(
+            "publish run %s has status=%s in the database (not a complete "
+            "publish); refusing to mark it as an incremental baseline "
+            "(state and manifest unchanged)",
+            expected_run, latest["status"],
+        )
+        return 1
+    if manifest.get("notes") == "partial":
+        logger.error(
+            "publish manifest for run %s is marked partial; refusing to mark "
+            "it as an incremental baseline (state and manifest unchanged)",
+            expected_run,
+        )
+        return 1
+    db_sources = sorted({s for s in (latest["sources"] or "").split(",") if s})
+    manifest_sources = sorted({str(s) for s in (manifest.get("sources") or []) if s})
+    if not manifest_sources or db_sources != manifest_sources:
+        logger.error(
+            "publish manifest sources %s do not match database run sources %s "
+            "for run %s; refusing to reconcile",
+            manifest_sources, db_sources, expected_run,
+        )
+        return 1
+    row_sources = sorted(r["source"] for r in run_rows)
+    if row_sources != db_sources or any(r["status"] != "ok" for r in run_rows):
+        logger.error(
+            "source_sync rows %s do not describe a complete publish of sources "
+            "%s for run %s; refusing to reconcile",
+            row_sources, db_sources, expected_run,
+        )
+        return 1
+    if manifest.get("snapshot_date") != latest["snapshot_date"]:
+        logger.error(
+            "publish manifest snapshot_date=%s does not match the database "
+            "run snapshot_date=%s for run %s; refusing to reconcile",
+            manifest.get("snapshot_date"), latest["snapshot_date"], expected_run,
+        )
+        return 1
+    db_sha = _sha256(db_path)
+    if not manifest.get("database_sha256") or manifest["database_sha256"] != db_sha:
+        logger.error(
+            "publish manifest database_sha256 does not match %s; evidence is "
+            "insufficient for recovery (state and manifest unchanged)", db_path,
+        )
+        return 1
+    report_path = reports_dir / "data-quality.json"
+    report_sha = _sha256(report_path)
+    if not manifest.get("report_sha256") or report_sha is None \
+            or manifest["report_sha256"] != report_sha:
+        logger.error(
+            "publish manifest report_sha256 does not match %s; evidence is "
+            "insufficient for recovery (state and manifest unchanged)", report_path,
+        )
+        return 1
+    if not state.reconcile_from_db(db_path):
+        logger.error(
+            "recovery: reconcile_from_db(%s) failed for run %s; state and "
+            "manifest unchanged", db_path, expected_run,
+        )
+        return 1
+    recovered_sources = sorted(state.get("sync_data").get("sources") or [])
+    if state.get("sync_data").get("run_id") != expected_run or recovered_sources != db_sources:
+        logger.error(
+            "recovery: reconciled state (run %s, sources %s) does not match "
+            "publish run %s / sources %s; refusing to persist",
+            state.get("sync_data").get("run_id"), recovered_sources,
+            expected_run, db_sources,
+        )
+        return 1
+    try:
+        state.save()
+    except OSError as exc:
+        logger.error(
+            "recovery: state for publish run %s could not be saved (%s); the "
+            "manifest stays state_committed=false — re-run sync_data.py to retry",
+            expected_run, exc,
+        )
+        return 1
+    recovered_manifest = dict(manifest)
+    recovered_manifest["state_committed"] = True
+    recovered_manifest["is_incremental_baseline"] = True
+    try:
+        write_manifest(recovered_manifest, mpath)
+    except OSError as exc:
+        logger.error(
+            "recovery: state was saved from the database, but the publish "
+            "manifest could not be marked committed (%s); it stays "
+            "state_committed=false — re-run sync_data.py to retry", exc,
+        )
+        return 1
+    logger.info(
+        "recovered publish run %s from the database (state_committed=true, "
+        "incremental baseline; image_stage=%s preserved)",
+        expected_run, recovered_manifest.get("image_stage"),
+    )
+    return None
+
+
 def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                 cache_dir: Path, state: SyncState, loader, reports_dir: Path,
                 run_id: str, persist_raw: bool, started_at: str) -> int:
     # --- guard: running a source subset that EXCLUDES a previously-ingested
     # source would wipe that source's derived rows from the published DB.
     existing = _count_existing(db_path)
+    # P-1a: a draft publish manifest (state_committed=false) is the durable
+    # split record. Honour it BEFORE the source-set guard, fetch and incremental
+    # no-op comparison: a failed state.save() leaves the PREVIOUS
+    # .sync_state.json (with older sources/hashes) on disk, so the no-op check
+    # could otherwise trust that stale baseline (or overwrite the manifest).
+    recovery = _recover_uncommitted_publish(db_path, state, reports_dir)
+    if recovery is not None:
+        return recovery
     # Recovery from "database published but state not committed" (S0-1): the
     # live DB has a real snapshot but .sync_state.json knows no source set, so
     # rebuild the incremental markers from the DB's latest successful run and
@@ -784,18 +968,20 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
     # killed process between publish and state save) recoverable on the next run.
     if existing > 0 and not state.get("sync_data").get("sources"):
         if state.reconcile_from_db(db_path):
-            saved = False
             try:
                 state.save()
-                saved = True
             except OSError as exc:
-                logger.warning("reconciled sync state could not be persisted: %s", exc)
-            # only mark the manifest committed when the state file was ACTUALLY
-            # persisted — otherwise a later run must still see the split and
-            # re-attempt recovery (P1-04).
-            if saved:
-                if _mark_state_committed(db_path, state):
-                    logger.info("marked prior publish manifest as state_committed=true")
+                # Never continue with an unpersisted recovery: a later run must
+                # still see the split and retry (P1-04).
+                logger.error(
+                    "could not persist reconciled sync state: %s; refusing to "
+                    "continue while the recovery is not durable", exc,
+                )
+                return 1
+            # _mark_state_committed returning False without a manifest is the
+            # normal legacy path (a later no-op backfills it), not a write failure.
+            if _mark_state_committed(db_path, state):
+                logger.info("marked prior publish manifest as state_committed=true")
             logger.info(
                 "reconciled sync state from database (previous publish may not "
                 "have committed .sync_state.json)"
@@ -1034,7 +1220,15 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
             write_manifest(manifest, manifest_path)
         except OSError as exc:
             # DB + state are committed; only the manifest finalization failed.
-            logger.warning("could not finalize publish manifest: %s", exc)
+            # Never report success with a draft manifest left on disk: the next
+            # run reconciles it from the database (P-1a).
+            logger.error(
+                "DATABASE PUBLISHED and sync state saved, but the publish "
+                "manifest could not be finalized (on disk it remains "
+                "state_committed=false): %s. Re-run sync_data.py to reconcile "
+                "the manifest from the database.", exc,
+            )
+            return 1
         logger.info("snapshot published to %s", db_path)
         # (the staged quality report was already promoted right after publish)
 

@@ -128,3 +128,16 @@ def test_review_conflicts_report_runs(fixture):
     assert "数据冲突审查报告" in text
     # a table with the source values is present
     assert "| 数码兽 |" in text
+
+
+def test_export_missing_db_creates_no_file(tmp_path):
+    """Exporting from a missing DB refuses cleanly and never creates an empty
+    SQLite file at the target path."""
+    missing = tmp_path / "absent.sqlite"
+    out = tmp_path / "out"
+    with pytest.raises(FileNotFoundError):
+        export.export_dataset(out, ["json"], missing)
+    assert not missing.exists()
+    assert not list(tmp_path.glob("absent.sqlite*"))
+    assert export.main(["--db", str(missing), "--out", str(out)]) == 2
+    assert not missing.exists()

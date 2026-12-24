@@ -166,6 +166,22 @@ def consistency_report(db_path: str | Path) -> dict:
             report_db_sha = json.loads(report.read_text("utf-8")).get("db_sha256")
         except (OSError, ValueError):
             report_db_sha = None
+    # "版次" check: the manifest records the schema version the DB was built
+    # against; it must still match the DB's own PRAGMA user_version. Read-only
+    # so diagnosing never mutates the database.
+    schema_version_matches_db = None
+    if manifest_present and db.exists():
+        import sqlite3
+
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            finally:
+                conn.close()
+            schema_version_matches_db = manifest.get("schema_version") == user_version
+        except sqlite3.Error:
+            schema_version_matches_db = None
     return {
         "manifest_present": manifest_present,
         "db_exists": db.exists(),
@@ -176,6 +192,8 @@ def consistency_report(db_path: str | Path) -> dict:
             manifest.get("report_sha256") == report_sha if manifest_present and report_sha else None
         ),
         "report_db_sha256_matches_db": (report_db_sha == db_sha if report_db_sha and db_sha else None),
+        "schema_version_matches_db": schema_version_matches_db,
+        "schema_version": manifest.get("schema_version"),
         "run_id": manifest.get("run_id"),
         "image_stage": manifest.get("image_stage"),
         "state_committed": manifest.get("state_committed"),

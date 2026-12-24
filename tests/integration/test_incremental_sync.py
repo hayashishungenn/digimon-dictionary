@@ -7,12 +7,16 @@ offline candidate rebuild from persisted raw records.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
 
 import scripts.sync_data as sync_data
+from pipeline.core.manifest import manifest_path_for, read_manifest
+from pipeline.core.models import records_payload_hash
 from pipeline.core.schema import connect
+from pipeline.core.sync_state import SyncState
 from tests.conftest import _mk, build_fixture_db
 
 
@@ -422,3 +426,97 @@ def test_noop_backfills_manifest_for_pre_manifest_db(env_db, tmp_path):
     assert manifest["state_committed"] is True
     assert manifest["is_incremental_baseline"] is True
     assert manifest["database_sha256"] == db_hash(env_db)
+
+
+def test_uncommitted_manifest_reconciles_before_stale_state_noop(env_db, tmp_path, monkeypatch):
+    """P-1a: A -> B -> A. The second run publishes B but SyncState.save raises,
+    leaving the old A state file and a draft manifest for B. The third run must
+    honour B's draft manifest (reconcile state from the database) rather than
+    trusting the stale A hash (which would false-noop and leave B live); after
+    rebuilding/publishing A a fourth A run is a true no-op."""
+    records_a = [
+        _mk("agumon", "Agumon", "アグモン", "亚古兽", dapi_id=1, skills=["Baby Flame"]),
+        _mk("greymon", "Greymon", "グレイモン", "暴龙兽", dapi_id=3),
+    ]
+    records_b = [
+        _mk("agumon", "Agumon", "アグモン", "亚古兽", dapi_id=1,
+            skills=["Baby Flame", "B-Move"]),
+        _mk("greymon", "Greymon", "グレイモン", "暴龙兽", dapi_id=3),
+    ]
+    loader_a = make_loader({"dapi": (records_a, None)})
+    loader_b = make_loader({"dapi": (records_b, None)})
+    hash_a = records_payload_hash(records_a)
+    hash_b = records_payload_hash(records_b)
+    assert hash_a != hash_b
+
+    real_save = SyncState.save
+    failing = {"on": False}
+
+    def flaky_save(self):
+        if failing["on"]:
+            raise OSError("simulated state save failure")
+        return real_save(self)
+
+    monkeypatch.setattr(SyncState, "save", flaky_save)
+    reports = tmp_path / "reports"
+    state_path = tmp_path / ".sync_state.json"
+    mpath = manifest_path_for(env_db)
+
+    # 1) A publishes cleanly and commits its state + manifest.
+    assert sync_data.run(["--sources", "dapi"], loader=loader_a, reports_dir=reports) == 0
+    state_a_text = state_path.read_text("utf-8")
+
+    # 2) B publishes but state.save() raises: run fails, DB is B, disk state
+    #    stays A, and the manifest is a draft for B (uncommitted, not baseline).
+    failing["on"] = True
+    assert sync_data.run(["--sources", "dapi"], loader=loader_b, reports_dir=reports) == 1
+    failing["on"] = False
+    draft = read_manifest(mpath)
+    assert draft is not None
+    assert draft["state_committed"] is False
+    assert draft["is_incremental_baseline"] is False
+    draft_run_id = draft["run_id"]
+    assert state_path.read_text("utf-8") == state_a_text
+    conn = connect(env_db)
+    skills_b = conn.execute("SELECT COUNT(*) FROM skill WHERE name_en='B-Move'").fetchone()[0]
+    conn.close()
+    assert skills_b == 1  # B is the live database
+
+    # 3) A again: the draft manifest is reconciled first, so the stale A state
+    #    hash cannot turn this into a false no-op; A is actually re-published.
+    assert sync_data.run(["--sources", "dapi"], loader=loader_a, reports_dir=reports) == 0
+    conn = connect(env_db)
+    skills_after = conn.execute("SELECT COUNT(*) FROM skill WHERE name_en='B-Move'").fetchone()[0]
+    latest_run = conn.execute(
+        "SELECT run_id, status FROM sync_run ORDER BY run_id DESC LIMIT 1"
+    ).fetchone()
+    conn.close()
+    assert skills_after == 0  # A is live again; B was replaced
+    assert latest_run["status"] == "ok"
+    assert latest_run["run_id"] != draft_run_id
+    state_after = json.loads(state_path.read_text("utf-8"))
+    assert state_after["sync_data"]["sources"] == ["dapi"]
+    assert state_after["sync_data"]["run_id"] == latest_run["run_id"]
+    assert state_after["dapi"]["content_hash"] == hash_a
+    assert state_after["dapi"]["content_hash"] != hash_b
+    manifest = read_manifest(mpath)
+    assert manifest["run_id"] == latest_run["run_id"]
+    assert manifest["state_committed"] is True
+    assert manifest["is_incremental_baseline"] is True
+    assert manifest["database_sha256"] == db_hash(env_db)
+    assert manifest["report_sha256"] == hashlib.sha256(
+        (reports / "data-quality.json").read_bytes()
+    ).hexdigest()
+
+    # 4) A again: genuinely unchanged -> incremental no-op; DB bytes, on-disk
+    #    state payload hash and manifest all stay untouched.
+    published = db_hash(env_db)
+    state_published_text = state_path.read_text("utf-8")
+    manifest_published = read_manifest(mpath)
+    assert sync_data.run(["--sources", "dapi"], loader=loader_a, reports_dir=reports) == 0
+    assert db_hash(env_db) == published
+    state_noop = json.loads(state_path.read_text("utf-8"))
+    assert state_noop["dapi"]["content_hash"] == hash_a
+    assert state_noop["dapi"]["content_hash"] != hash_b
+    assert state_path.read_text("utf-8") == state_published_text
+    assert read_manifest(mpath) == manifest_published

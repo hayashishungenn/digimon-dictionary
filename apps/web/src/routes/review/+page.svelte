@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { api, debounce, reviewExportUrl, userMessage, type ReviewListFilters } from '$lib/api/client';
+	import { onMount, untrack } from 'svelte';
+	import { api, reviewExportUrl, userMessage, type ReviewListFilters } from '$lib/api/client';
 	import type { ReviewCategory, ReviewItem, ReviewStats, ReviewStatus } from '$lib/api/types';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import ErrorState from '$lib/components/ErrorState.svelte';
@@ -89,10 +89,13 @@
 		});
 	}
 
-	// P4: keyword / entity-type typing is debounced (250ms) and stats are
-	// fetched on a slower cadence than the list, so fast typing does not
-	// hammer /review/stats on every keystroke. Status/category/pager
-	// changes still load immediately.
+	// P4 / D3: status, category and pager changes load immediately; keyword and
+	// entity-type typing are debounced (250ms) so fast typing sends one request.
+	// The reactive effect below tracks ONLY status/category/offset — reading
+	// query/entityType inside load() happens through untrack(), so a keystroke
+	// cannot trigger an immediate load on top of the debounce. Stats are
+	// refreshed once per completed list load (decoupled from the list: a stats
+	// failure never blanks the list).
 	let statsSeq = 0;
 	async function loadStats(): Promise<void> {
 		const mine = ++statsSeq;
@@ -104,13 +107,13 @@
 			// stats are decorative — a failure must not blank the list
 		}
 	}
-	const scheduleStats = debounce(() => void loadStats(), 1000);
 
 	async function load(): Promise<void> {
 		const sequence = ++requestSequence;
 		loading = true;
 		error = null;
 		actionError = null;
+		writeUrl();
 		try {
 			const list = await api.review(currentFilters());
 			if (sequence !== requestSequence) return;
@@ -124,7 +127,15 @@
 			if (sequence === requestSequence) loading = false;
 		}
 	}
-	const scheduleLoad = debounce(() => void load(), 250);
+
+	let loadTimer: ReturnType<typeof setTimeout> | undefined;
+	function scheduleLoad(): void {
+		if (loadTimer) clearTimeout(loadTimer);
+		loadTimer = setTimeout(() => {
+			loadTimer = undefined;
+			void load();
+		}, 250);
+	}
 
 	function writeUrl(): void {
 		const params = new URLSearchParams();
@@ -256,8 +267,17 @@
 
 	$effect(() => {
 		if (!ready) return;
-		void load();
-		writeUrl();
+		// Only the immediate controls are tracked. load() reads status/category/
+		// query/entityType/offset itself; untrack() keeps query/entityType (and
+		// everything else read inside) from subscribing this effect.
+		void status;
+		void category;
+		void offset;
+		if (loadTimer) {
+			clearTimeout(loadTimer);
+			loadTimer = undefined;
+		}
+		untrack(() => void load());
 	});
 
 	onMount(() => {

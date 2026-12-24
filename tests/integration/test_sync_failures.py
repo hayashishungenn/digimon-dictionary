@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 
 import scripts.sync_data as sync_data
-from pipeline.core.manifest import consistency_report, manifest_path_for, read_manifest
+from pipeline.core.manifest import (
+    consistency_report,
+    manifest_path_for,
+    read_manifest,
+    write_manifest,
+)
 from pipeline.core.schema import SCHEMA_VERSION, connect
 from pipeline.core.sync_state import SyncState
 from tests.conftest import _mk, build_fixture_db
@@ -733,18 +738,25 @@ def test_reconcile_does_not_mark_committed_when_state_save_fails(env_db, tmp_pat
     assert sync_data.run(["--sources", "dapi"], loader=loader,
                          reports_dir=tmp_path / "reports") != 0
     assert read_manifest(manifest_path_for(env_db))["state_committed"] is False
+    published = db_hash(env_db)
 
     # 2) next run reconciles state from the DB but ITS save also fails -> the
-    #    manifest must NOT be flipped to committed
+    #    run must fail (P-1a), the manifest must NOT be flipped to committed,
+    #    and the database stays untouched
     assert sync_data.run(["--sources", "dapi"], loader=loader,
-                         reports_dir=tmp_path / "reports") == 0
-    assert read_manifest(manifest_path_for(env_db))["state_committed"] is False
+                         reports_dir=tmp_path / "reports") == 1
+    assert db_hash(env_db) == published
+    manifest = read_manifest(manifest_path_for(env_db))
+    assert manifest["state_committed"] is False
+    assert manifest["is_incremental_baseline"] is False
 
     # 3) once the save works, the reconcile persists state and heals the manifest
     failing["on"] = False
     assert sync_data.run(["--sources", "dapi"], loader=loader,
                          reports_dir=tmp_path / "reports") == 0
-    assert read_manifest(manifest_path_for(env_db))["state_committed"] is True
+    manifest = read_manifest(manifest_path_for(env_db))
+    assert manifest["state_committed"] is True
+    assert manifest["is_incremental_baseline"] is True
     state_data = json.loads((tmp_path / ".sync_state.json").read_text("utf-8"))
     assert state_data["sync_data"]["sources"] == ["dapi"]
 
@@ -844,3 +856,286 @@ def test_report_json_promotion_failure_is_honest(env_db, tmp_path, monkeypatch, 
     assert "DATABASE PUBLISHED" in caplog.text
     # staged JSON retained for recovery
     assert (tmp_path / "reports" / ".staging" / "data-quality.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# P-1a: draft publish manifest (state_committed=false) recovery + finalize write
+# ---------------------------------------------------------------------------
+def test_manifest_finalize_write_failure_returns_nonzero_and_recovers(env_db, tmp_path, monkeypatch):
+    """P-1a: DB published and state saved, but the manifest finalization write
+    (the second write_manifest) fails -> exit 1 and the on-disk manifest stays
+    a draft; a retry with the same payload heals it without rebuilding the DB."""
+    real_write = sync_data.write_manifest
+    calls = {"n": 0}
+
+    def fail_second_write(manifest, path=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated manifest finalize failure")
+        return real_write(manifest, path)
+
+    monkeypatch.setattr(sync_data, "write_manifest", fail_second_write)
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    rc = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports)
+    assert rc == 1
+    assert calls["n"] == 2  # draft write succeeded; the finalize write failed
+    assert digimon_count(env_db) == len(SUCCESS_RECORDS)
+    mpath = manifest_path_for(env_db)
+    draft = read_manifest(mpath)
+    assert draft is not None
+    assert draft["state_committed"] is False
+    assert draft["is_incremental_baseline"] is False
+    published = db_hash(env_db)
+    state_data = json.loads((tmp_path / ".sync_state.json").read_text("utf-8"))
+    assert state_data["sync_data"]["sources"] == ["dapi"]
+
+    # clear the fault: the same payload reconciles the manifest and skips rebuild
+    monkeypatch.setattr(sync_data, "write_manifest", real_write)
+    rc = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports)
+    assert rc == 0
+    assert db_hash(env_db) == published
+    healed = read_manifest(mpath)
+    assert healed["state_committed"] is True
+    assert healed["is_incremental_baseline"] is True
+    assert healed["run_id"] == draft["run_id"]
+    assert healed["image_stage"] == "skipped"
+
+
+def test_recovery_manifest_mark_failure_keeps_draft_and_retries(env_db, tmp_path, monkeypatch):
+    """P-1a: when recovery's manifest mark write fails the run returns 1 and the
+    draft stays state_committed=false; a later retry commits the same run's
+    manifest without rebuilding the database. The recovery round wraps the real
+    SyncState.save and intercepts the committed write_manifest call, proving the
+    state was saved once and only then the manifest mark failed."""
+    real_write = sync_data.write_manifest
+    calls = {"n": 0}
+
+    def fail_finalize(manifest, path=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated manifest finalize failure")
+        return real_write(manifest, path)
+
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    mpath = manifest_path_for(env_db)
+    state_path = tmp_path / ".sync_state.json"
+    monkeypatch.setattr(sync_data, "write_manifest", fail_finalize)
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 1
+    assert calls["n"] == 2  # draft write + failed finalize write in the first run
+    published = db_hash(env_db)
+    draft = read_manifest(mpath)
+    assert draft["state_committed"] is False
+    draft_run_id = draft["run_id"]
+
+    # recovery: wrap the real SyncState.save and intercept the committed
+    # write_manifest write so the injection proves the actual save happened first
+    real_save = SyncState.save
+    events: list[str] = []
+    save_enters = {"n": 0}
+    save_ok = {"ok": False}
+    mark_hits = {"n": 0}
+
+    def spy_save(self):
+        save_enters["n"] += 1
+        real_save(self)
+        on_disk = json.loads(state_path.read_text("utf-8"))
+        assert on_disk["sync_data"]["run_id"] == draft_run_id
+        save_ok["ok"] = True
+        events.append("state_saved")
+        return None
+
+    def fail_mark(manifest, path=None):
+        if manifest.get("state_committed") is True:
+            mark_hits["n"] += 1
+            assert save_ok["ok"] is True
+            assert manifest.get("run_id") == draft_run_id
+            assert events == ["state_saved"]
+            events.append("mark_failed")
+            raise OSError("simulated manifest mark failure")
+        return real_write(manifest, path)
+
+    monkeypatch.setattr(SyncState, "save", spy_save)
+    monkeypatch.setattr(sync_data, "write_manifest", fail_mark)
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 1
+    assert save_enters["n"] == 1
+    assert save_ok["ok"] is True
+    assert mark_hits["n"] == 1
+    assert events == ["state_saved", "mark_failed"]
+    assert db_hash(env_db) == published
+    still = read_manifest(mpath)
+    assert still["state_committed"] is False
+    assert still["is_incremental_baseline"] is False
+    assert still["run_id"] == draft_run_id
+    state_after_recovery = json.loads(state_path.read_text("utf-8"))
+    assert state_after_recovery["sync_data"]["sources"] == ["dapi"]
+    assert state_after_recovery["sync_data"]["run_id"] == draft_run_id
+
+    # clear the fault: the next run commits the same run's manifest, no rebuild
+    monkeypatch.setattr(SyncState, "save", real_save)
+    monkeypatch.setattr(sync_data, "write_manifest", real_write)
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+    assert db_hash(env_db) == published
+    healed = read_manifest(mpath)
+    assert healed["state_committed"] is True
+    assert healed["is_incremental_baseline"] is True
+    assert healed["run_id"] == draft_run_id
+    assert healed["image_stage"] == "skipped"
+
+
+def test_recovery_preserves_pending_image_stage(env_db, tmp_path, monkeypatch):
+    """P-1a: a draft manifest from a run that failed state.save() before the
+    image stage (image_stage=pending) recovers as an incremental baseline while
+    keeping image_stage=pending (never re-labelled ok/skipped)."""
+    from pipeline.core.sync_state import SyncState
+
+    real_save = SyncState.save
+    failing = {"on": True}
+
+    def flaky_save(self):
+        if failing["on"]:
+            raise OSError("simulated state save failure before image stage")
+        return real_save(self)
+
+    monkeypatch.setattr(SyncState, "save", flaky_save)
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    rc = sync_data.run(["--sources", "dapi", "--images"], loader=loader, reports_dir=reports)
+    assert rc == 1
+    published = db_hash(env_db)
+    mpath = manifest_path_for(env_db)
+    draft = read_manifest(mpath)
+    assert draft["state_committed"] is False
+    assert draft["image_stage"] == "pending"
+
+    failing["on"] = False
+    rc = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports)
+    assert rc == 0
+    assert db_hash(env_db) == published
+    healed = read_manifest(mpath)
+    assert healed["state_committed"] is True
+    assert healed["is_incremental_baseline"] is True
+    assert healed["image_stage"] == "pending"
+
+
+def test_draft_manifest_run_mismatch_is_refused(env_db, tmp_path):
+    """P-1a: a draft manifest whose run_id is not the database's current run
+    must be refused (exit 1) without overwriting state or manifest."""
+    reports = tmp_path / "reports"
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+    published = db_hash(env_db)
+    mpath = manifest_path_for(env_db)
+    manifest = read_manifest(mpath)
+    manifest["state_committed"] = False
+    manifest["run_id"] = "20990101T000000000000-dead"
+    write_manifest(manifest, mpath)
+    state_before = (tmp_path / ".sync_state.json").read_text("utf-8")
+
+    rc = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports)
+    assert rc == 1
+    assert db_hash(env_db) == published
+    after = read_manifest(mpath)
+    assert after["state_committed"] is False
+    assert after["run_id"] == "20990101T000000000000-dead"
+    assert (tmp_path / ".sync_state.json").read_text("utf-8") == state_before
+
+
+def test_draft_manifest_for_partial_run_is_refused_with_old_ok_history(env_db, tmp_path, monkeypatch):
+    """P-1a: a draft manifest for a partial publish must not be reconciled from
+    an older ok run still preserved in sync_run; state and manifest stay
+    untouched and the run exits 1."""
+    from pipeline.core.sync_state import SyncState
+
+    real_save = SyncState.save
+    failing = {"on": False}
+
+    def flaky_save(self):
+        if failing["on"]:
+            raise OSError("simulated state save failure on partial publish")
+        return real_save(self)
+
+    monkeypatch.setattr(SyncState, "save", flaky_save)
+    reports = tmp_path / "reports"
+    loader_full = make_loader({"dapi": (SUCCESS_RECORDS, None), "official": ([], None)})
+    assert sync_data.run(["--sources", "dapi,official"], loader=loader_full,
+                         reports_dir=reports) == 0
+
+    failing["on"] = True
+    loader_partial = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    rc = sync_data.run(["--sources", "dapi", "--partial-ok", "--publish-partial"],
+                       loader=loader_partial, reports_dir=reports)
+    assert rc == 1
+    failing["on"] = False
+
+    mpath = manifest_path_for(env_db)
+    draft = read_manifest(mpath)
+    assert draft is not None
+    assert draft["state_committed"] is False
+    assert draft["is_incremental_baseline"] is False
+    assert draft["notes"] == "partial"
+    draft_run_id = draft["run_id"]
+    published = db_hash(env_db)
+    state_before = (tmp_path / ".sync_state.json").read_text("utf-8")
+
+    conn = connect(env_db)
+    runs = {r["run_id"]: r["status"] for r in conn.execute("SELECT run_id, status FROM sync_run")}
+    conn.close()
+    assert runs[draft_run_id] == "partial"
+    assert sorted(runs.values()) == ["ok", "partial"]
+
+    rc3 = sync_data.run(["--sources", "dapi"], loader=loader_partial, reports_dir=reports)
+    assert rc3 == 1
+    assert db_hash(env_db) == published
+    after = read_manifest(mpath)
+    assert after["state_committed"] is False
+    assert after["run_id"] == draft_run_id
+    assert after["is_incremental_baseline"] is False
+    assert (tmp_path / ".sync_state.json").read_text("utf-8") == state_before
+
+
+def test_resolved_review_item_survives_rebuild(env_db, tmp_path):
+    """D2: a resolved/wontfix review item whose problem is regenerated on a
+    later rebuild must keep the human decision + note instead of being dropped
+    by the fingerprint unique index and reopening as an open item."""
+    rec_a = _mk("agumon", "Agumon", "アグモン", "亚古兽", dapi_id=1)
+    rec_a.evolves_to = ["999"]  # unresolved target -> review item queued
+    loader_a = make_loader({"dapi": ([rec_a], None)})
+    reports = tmp_path / "reports"
+    assert sync_data.run(["--sources", "dapi"], loader=loader_a,
+                         reports_dir=reports) == 0
+
+    conn = connect(env_db)
+    row = conn.execute(
+        "SELECT id, fingerprint FROM manual_review_queue "
+        "WHERE status='open' AND reason LIKE 'unresolved evolution%'"
+    ).fetchone()
+    assert row is not None and row["fingerprint"]
+    conn.execute(
+        "UPDATE manual_review_queue SET status='resolved', note='reviewed by human', "
+        "resolved_at='2026-12-24T00:00:00+00:00' WHERE id=?",
+        [row["id"]],
+    )
+    conn.commit()
+    conn.close()
+
+    # change the payload (profile) so this is a real rebuild, not a no-op;
+    # the unresolved-evolution problem keeps the same stable fingerprint.
+    rec_b = _mk("agumon", "Agumon", "アグモン", "亚古兽", dapi_id=1,
+                profile_en="Updated profile text.")
+    rec_b.evolves_to = ["999"]
+    loader_b = make_loader({"dapi": ([rec_b], None)})
+    assert sync_data.run(["--sources", "dapi"], loader=loader_b,
+                         reports_dir=reports) == 0
+
+    conn = connect(env_db)
+    rows = conn.execute(
+        "SELECT status, note, fingerprint FROM manual_review_queue "
+        "WHERE reason LIKE 'unresolved evolution%'"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0]["status"] == "resolved"
+    assert rows[0]["note"] == "reviewed by human"
+    assert rows[0]["fingerprint"] == row["fingerprint"]

@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pipeline.core.config import DB_PATH, IMAGES_DIR, REPORTS_DIR
+from pipeline.core.config import DB_PATH, IMAGES_DIR
 from pipeline.core.manifest import consistency_report, manifest_path_for, read_manifest
 
 
@@ -124,9 +124,13 @@ def _db_info(db: Path) -> dict:
 
 
 def _report_matches_db(db_path: Path, db: dict) -> bool | None:
-    """True when the quality report's db_sha256 matches the current database
-    (P2-01); None when there is no report to compare."""
-    report_path = REPORTS_DIR / "data-quality.json"
+    """True when the target database's own quality report matches it (P2-01).
+
+    The report is looked up next to the database being diagnosed
+    (``<db dir>/reports/data-quality.json``), never a global reports directory,
+    so diagnosing a backup/copy is compared against the matching snapshot's
+    report. Returns None when there is no report for this database to compare."""
+    report_path = Path(db_path).parent / "reports" / "data-quality.json"
     if not report_path.exists() or not db.get("exists"):
         return None
     try:
@@ -177,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         "publish_manifest": {
             "run_id": manifest.get("run_id"),
             "snapshot_date": manifest.get("snapshot_date"),
+            "schema_version": manifest.get("schema_version"),
             "image_stage": manifest.get("image_stage"),
             "state_committed": manifest.get("state_committed"),
             "is_incremental_baseline": manifest.get("is_incremental_baseline"),
@@ -217,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     m = report["publish_manifest"]
     if m["run_id"]:
         print(f"manifest:  run {m['run_id']} snapshot={m['snapshot_date']} "
+              f"schema=v{m['schema_version']} "
               f"image_stage={m['image_stage']} state_committed={m['state_committed']} "
               f"baseline={m['is_incremental_baseline']}")
     else:
@@ -226,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"consistency: db={mc['database_sha256_matches_db']} "
               f"report_sha={mc['report_sha256_matches_report']} "
               f"report_db_sha={mc['report_db_sha256_matches_db']} "
+              f"schema_v={mc['schema_version_matches_db']} "
               f"image_stage={mc['image_stage']} state_committed={mc['state_committed']}")
     print(f"images:    {report['image_cache_dir']} (local cache, not committed)")
     return 0

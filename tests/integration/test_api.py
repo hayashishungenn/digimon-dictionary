@@ -697,3 +697,122 @@ def test_etag_roundtrip_and_invalidation(client):
         r2 = client.get(path, params=params, headers={"If-None-Match": etag})
         assert r2.status_code == 304, path
         assert r2.content == b"", path
+
+
+# ---------------------------------------------------------------------------
+# D3: rank/None fixes — prefix-first trigram ranking, one-pass search page,
+# deterministic list pagination.
+# ---------------------------------------------------------------------------
+def test_search_trigram_ranks_prefix_match_first(tmp_path):
+    """A long-alias / prefixed entity must not outrank the canonical name that
+    starts with the query (real DB: Wargre -> WarGreymon, Agum -> Agumon)."""
+    from apps.api import queries
+    from pipeline.core.models import MatchedEntity
+    from pipeline.merge.store import CanonicalStore
+    from tests.conftest import _mk, build_fixture_db
+
+    conn = build_fixture_db(tmp_path / "rank.sqlite")
+    store = CanonicalStore(conn)
+    for slug, en, ja, zh in (
+        ("vr-wargrey", "VR-WarGrey", "VR-ウォーグレイ", "VR战斗暴龙兽"),
+        ("bushi-agumon", "BushiAgumon", "ブシアグモン", "武士亚古兽"),
+    ):
+        rec = _mk(slug, en, ja, zh, dapi_id=900 + len(slug))
+        store.upsert_entity(MatchedEntity(canonical_slug=slug, records=[rec]))
+    store.rebuild_fts()
+    conn.commit()
+
+    wargre = [i["canonical_slug"] for i in queries.search_digimon(conn, "Wargre", limit=10)]
+    assert wargre[0] == "wargreymon"
+    assert "vr-wargrey" in wargre
+
+    agum = [i["canonical_slug"] for i in queries.search_digimon(conn, "Agum", limit=10)]
+    assert agum[0] == "agumon"
+    assert "bushi-agumon" in agum
+    conn.close()
+
+
+def test_search_page_one_pass_equivalence(fixture_db):
+    """search_page (used by /api/search) returns exactly the two-step result."""
+    from apps.api import queries
+
+    _path, conn = fixture_db
+    cases = [
+        ("Agumon", {}),
+        ("a", {"limit": 2, "offset": 2}),
+        ("Grey", {"level": "ultimate", "limit": 5}),
+        ("亚", {"limit": 3}),
+    ]
+    for q, kw in cases:
+        filters = {k: v for k, v in kw.items() if k not in ("limit", "offset")}
+        page, total = queries.search_page(conn, q, **kw)
+        two_step = queries.search_digimon(conn, q, **kw)
+        assert [i["id"] for i in page] == [i["id"] for i in two_step], q
+        assert total == queries.search_count(conn, q, **filters), q
+
+
+def test_list_pagination_tie_break_is_deterministic(tmp_path):
+    """Duplicate name_en values must not make LIMIT/OFFSET pages repeat or skip
+    rows; the id tie-breaker keeps pages stable and complete."""
+    from apps.api import queries
+    from pipeline.core.models import MatchedEntity
+    from pipeline.merge.store import CanonicalStore
+    from tests.conftest import _mk, build_fixture_db
+
+    conn = build_fixture_db(tmp_path / "ties.sqlite")
+    store = CanonicalStore(conn)
+    dup = _mk("agumon-alt", "Agumon", "アグモン亜種", "亚古兽亚种", dapi_id=77)
+    store.upsert_entity(MatchedEntity(canonical_slug="agumon-alt", records=[dup]))
+    store.rebuild_fts()
+    conn.commit()
+
+    total = queries.count_digimon(conn)
+    ids = []
+    for offset in range(0, total, 2):
+        ids += [r["id"] for r in queries.list_digimon(conn, limit=2, offset=offset, sort="name")]
+    assert len(ids) == total and len(set(ids)) == total
+    # repeating the same page yields the same order
+    first = [r["id"] for r in queries.list_digimon(conn, limit=2, offset=2, sort="name")]
+    assert first == [r["id"] for r in queries.list_digimon(conn, limit=2, offset=2, sort="name")]
+    # sort=level (many ties) also pages without overlap
+    level_ids = []
+    for offset in range(0, total, 3):
+        level_ids += [r["id"] for r in queries.list_digimon(conn, limit=3, offset=offset, sort="level")]
+    assert len(level_ids) == total and len(set(level_ids)) == total
+    conn.close()
+
+
+def test_trigram_successful_empty_does_not_rescan_like(fixture_db, monkeypatch):
+    """A successful trigram miss is authoritative (no extra full LIKE scan)."""
+    from apps.api import queries
+
+    _path, conn = fixture_db
+    calls = {"trigram": 0, "like": 0}
+    real_trigram = queries._search_via_trigram
+    real_like = queries._search_via_like
+
+    def trigram(*a, **k):
+        calls["trigram"] += 1
+        return real_trigram(*a, **k)
+
+    def like(*a, **k):
+        calls["like"] += 1
+        return real_like(*a, **k)
+
+    monkeypatch.setattr(queries, "_search_via_trigram", trigram)
+    monkeypatch.setattr(queries, "_search_via_like", like)
+    assert queries.search_digimon(conn, "NoSuchMon", limit=10) == []
+    assert calls == {"trigram": 1, "like": 0}
+
+
+def test_trigram_absent_falls_back_to_like(tmp_path):
+    """Legacy DB without digimon_fts_trg still finds >=3-char substrings via LIKE."""
+    from apps.api import queries
+    from tests.conftest import build_fixture_db
+
+    conn = build_fixture_db(tmp_path / "legacy.sqlite")
+    conn.execute("DROP TABLE digimon_fts_trg")
+    conn.commit()
+    slugs = [i["canonical_slug"] for i in queries.search_digimon(conn, "Agum", limit=10)]
+    assert "agumon" in slugs
+    conn.close()

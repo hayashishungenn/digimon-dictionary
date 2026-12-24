@@ -403,10 +403,12 @@
 	</div>
 {/if}
 
-<div class="result-count mono">
-	共 {total} 只
-	{#if searchMode && q}<span class="faint">（搜索 “{q}”）</span>{/if}
-</div>
+{#if !error && !(loading && items.length === 0)}
+	<div class="result-count mono">
+		共 {total} 只
+		{#if searchMode && q}<span class="faint">（搜索 “{q}”）</span>{/if}
+	</div>
+{/if}
 
 {#if loading && items.length === 0}
 	<SkeletonGrid count={12} />

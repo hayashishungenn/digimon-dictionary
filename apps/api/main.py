@@ -353,10 +353,9 @@ def search(
         filters = dict(level=level, attribute=attribute, type_name=type,
                        field=field, group=group, x_antibody=x_antibody,
                        official=official)
-        items = queries.search_digimon(conn, q, limit=limit, offset=offset, **filters)
+        items, total = queries.search_page(conn, q, limit=limit, offset=offset, **filters)
         for it in items:
             it["thumbnail"] = _thumb_servable(it)
-        total = queries.search_count(conn, q, **filters)
         return {"query": q, "items": items, "count": len(items),
                 "total": total, "limit": limit, "offset": offset}
     finally:

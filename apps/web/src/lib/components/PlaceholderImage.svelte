@@ -36,7 +36,11 @@
 			class:img-visible={loaded}
 		/>
 	{/if}
-	{#if failed || !src}
+	<!-- The placeholder also covers the loading window (not only failure), so a
+	     slow image never leaves an empty box while it is still loading; it is
+	     removed once the image has loaded (so transparency shows the page, not
+	     the striped placeholder). -->
+	{#if failed || !src || !loaded}
 		<span class="img-placeholder" role="img" aria-label={alt}>
 			{label ?? 'NO IMAGE'}
 		</span>
