@@ -69,7 +69,8 @@ def main(argv: list[str] | None = None) -> int:
     if has_chosen:
         header += " 选择 | 状态 |"
     lines.append(header)
-    lines.append("|" + "---|" * header.count("|"))
+    n_cols = header.count("|") - 1  # leading + trailing pipe are delimiters
+    lines.append("|" + "---|" * n_cols)
     for r in rows:
         slug = r["canonical_slug"] or "?"
         display = r["display"] or slug

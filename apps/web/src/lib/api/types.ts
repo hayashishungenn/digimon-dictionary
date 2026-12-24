@@ -145,6 +145,11 @@ export interface Relation {
 	relation_type: string;
 	source: string | null;
 	note: string | null;
+	/** Explicit direction on the original relation row. */
+	direction: 'out' | 'in';
+	from_id: number;
+	/** For an outgoing relation to_id is the other entity; for an incoming one
+	 * `to_id` is the current entity and the other side is `from_id`. */
 	to_id: number;
 	canonical_slug: string;
 	name_zh_cn: string | null;

@@ -624,7 +624,18 @@ def _publish_reports(staging: Path, reports_dir: Path, db_sha256: str | None) ->
 
             data = _json.loads(staged.read_text("utf-8"))
             data["db_sha256"] = db_sha256
-            staged.write_text(_json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
+            rewritten = staged.with_name(staged.name + ".tmp")
+            try:
+                rewritten.write_text(
+                    _json.dumps(data, indent=2, ensure_ascii=False), "utf-8"
+                )
+                os.replace(rewritten, staged)
+            finally:
+                if rewritten.exists():
+                    try:
+                        rewritten.unlink()
+                    except OSError:
+                        pass
         target = reports_dir / name
         try:
             os.replace(staged, target)
@@ -682,7 +693,10 @@ def run(argv: list[str] | None = None, *, loader=None, reports_dir: Path | None 
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    sources = list(dict.fromkeys(s.strip() for s in args.sources.split(",") if s.strip()))
+    if not sources:
+        logger.error("no sources specified (--sources must name at least one source)")
+        return 1
     missing = [s for s in sources if s not in ALL_SOURCES]
     if missing:
         logger.error("unknown sources: %s", missing)
@@ -692,10 +706,6 @@ def run(argv: list[str] | None = None, *, loader=None, reports_dir: Path | None 
     candidate = db_path.with_name(db_path.stem + ".candidate.sqlite")
     cache_dir = db_path.parent / ".http_cache"
     state = SyncState(db_path.parent / ".sync_state.json")
-
-    # --force: remove the repo-internal HTTP cache (validated path only).
-    if args.force and not _clear_http_cache(cache_dir, db_path.parent):
-        return 1
 
     started_at = _now()  # run-level start (sync_run.started_at, S0-1)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f") + f"-{os.getpid():x}"
@@ -895,14 +905,15 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
         )
         return 1
     report_path = reports_dir / "data-quality.json"
-    report_sha = _sha256(report_path)
-    if not manifest.get("report_sha256") or report_sha is None \
-            or manifest["report_sha256"] != report_sha:
-        logger.error(
-            "publish manifest report_sha256 does not match %s; evidence is "
-            "insufficient for recovery (state and manifest unchanged)", report_path,
-        )
-        return 1
+    recorded_report_sha = manifest.get("report_sha256")
+    if recorded_report_sha:
+        report_sha = _sha256(report_path)
+        if report_sha is None or recorded_report_sha != report_sha:
+            logger.error(
+                "publish manifest report_sha256 does not match %s; evidence is "
+                "insufficient for recovery (state and manifest unchanged)", report_path,
+            )
+            return 1
     if not state.reconcile_from_db(db_path):
         logger.error(
             "recovery: reconcile_from_db(%s) failed for run %s; state and "
@@ -930,6 +941,29 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
     recovered_manifest = dict(manifest)
     recovered_manifest["state_committed"] = True
     recovered_manifest["is_incremental_baseline"] = True
+    if not recorded_report_sha:
+        # Draft manifest written when quality-report promotion failed after the
+        # DB publish: regenerate the report from the (already validated and
+        # published) database, then record its fingerprint.
+        try:
+            from pipeline.validation.validator import run_and_write
+
+            run_and_write(db_path, reports_dir=reports_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "recovery: state saved but the quality report could not be regenerated "
+                "(%s); manifest stays state_committed=false — re-run sync_data.py to retry",
+                exc,
+            )
+            return 1
+        new_report_sha = _sha256(report_path)
+        if new_report_sha is None:
+            logger.error(
+                "recovery: regenerated quality report missing at %s; manifest stays "
+                "state_committed=false", report_path,
+            )
+            return 1
+        recovered_manifest["report_sha256"] = new_report_sha
     try:
         write_manifest(recovered_manifest, mpath)
     except OSError as exc:
@@ -1011,6 +1045,12 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         if dropped:
             logger.warning("source set change: dropping %s — building a partial candidate", dropped)
 
+    # --force clears the repo-internal HTTP cache INSIDE the sync lock: doing it
+    # before acquiring the lock could delete a cache another held sync is using
+    # (the failing --force run would then destroy its cache before exiting).
+    if args.force and not _clear_http_cache(cache_dir, db_path.parent):
+        return 1
+
     cleanup_db_files(candidate)  # remove any stale candidate from a prior run
     conn: sqlite3.Connection | None = None
     fetcher: Fetcher | None = None
@@ -1055,12 +1095,24 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                     all_unchanged = False
                     break
             if all_unchanged:
-                logger.info(
-                    "all sources unchanged since the last successful sync; "
-                    "incremental no-op (database already current)"
-                )
-                _backfill_manifest(db_path, state, reports_dir, sources)
-                return 0
+                skip_noop = False
+                if args.images:
+                    prev_manifest = read_manifest(manifest_path_for(db_path)) or {}
+                    if prev_manifest.get("image_stage") != "ok":
+                        # --images must still run when the previous publish did
+                        # not complete the image stage (skipped/failed/pending).
+                        skip_noop = True
+                        logger.info(
+                            "incremental no-op skipped: --images requested and previous "
+                            "image_stage=%s (not ok)", prev_manifest.get("image_stage"),
+                        )
+                if not skip_noop:
+                    logger.info(
+                        "all sources unchanged since the last successful sync; "
+                        "incremental no-op (database already current)"
+                    )
+                    _backfill_manifest(db_path, state, reports_dir, sources)
+                    return 0
 
         snap_date = _build_db(conn, records_by_source, sources, partial=partial,
                               run_id=run_id, source_stats=source_stats,
@@ -1160,6 +1212,33 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                 "state from the database) or restore from a backup.",
                 exc, staging_reports,
             )
+            # Leave a durable draft manifest so the next run recognizes the
+            # split and reconciles it instead of trusting the stale previous
+            # manifest/state (report_sha256 is unknown -> null; recovery
+            # regenerates the report from the published DB).
+            draft = build_manifest(
+                run_id=run_id,
+                snapshot_date=snap_date,
+                sources=sources,
+                db_sha256=db_sha,
+                report_sha256=None,
+                schema_version=SCHEMA_VERSION,
+                image_stage="pending" if args.images else "skipped",
+                is_incremental_baseline=False,
+                state_committed=False,
+                notes="partial" if partial else None,
+            )
+            try:
+                write_manifest(draft, manifest_path_for(db_path))
+                logger.error(
+                    "wrote draft publish manifest (state_committed=false, "
+                    "report_sha256=null); the next sync_data.py run reconciles it"
+                )
+            except OSError as manifest_exc:
+                logger.error(
+                    "could not write draft publish manifest (%s); manual recovery required",
+                    manifest_exc,
+                )
             return 1
         if not report_promoted:
             # JSON promoted but the Markdown report failed — the JSON is the

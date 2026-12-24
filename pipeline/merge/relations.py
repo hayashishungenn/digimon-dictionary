@@ -80,11 +80,16 @@ def infer_relations(conn: sqlite3.Connection) -> int:
             base_id = by_norm.get(re.sub(r"[^a-z0-9]", "", base))
         if base_id is None:
             missing_base += 1
+            detail = {"canonical_slug": slug, "implied_base": base}
+            reason = f"variant slug '{slug}' implies base '{base}' which does not exist"
+            from pipeline.merge.store import review_fingerprint
+
             conn.execute(
-                """INSERT OR IGNORE INTO manual_review_queue(entity_type, entity_id, reason, detail)
-                   VALUES('digimon',?,?,?)""",
-                [did, f"variant slug '{slug}' implies base '{base}' which does not exist",
-                 json.dumps({"canonical_slug": slug, "implied_base": base}, ensure_ascii=False)],
+                """INSERT OR IGNORE INTO manual_review_queue
+                   (entity_type, entity_id, reason, detail, fingerprint)
+                   VALUES('digimon',?,?,?,?)""",
+                [did, reason, json.dumps(detail, ensure_ascii=False),
+                 review_fingerprint("digimon", did, reason, detail)],
             )
             continue
         if base_id == did:
@@ -93,14 +98,15 @@ def infer_relations(conn: sqlite3.Connection) -> int:
         if rel_type is None:
             continue
         rule = _matching_rule(slug)
-        conn.execute(
+        cur = conn.execute(
             """INSERT OR IGNORE INTO digimon_relation
                (from_digimon_id, to_digimon_id, relation_type, source, note)
                VALUES(?,?,?,?,?)""",
             [did, base_id, rel_type, "inferred",
              f"inferred from slug rule '{rule}' (base '{base}')"],
         )
-        added += 1
+        if cur.rowcount:
+            added += 1
     conn.commit()
     if missing_base:
         logger.info("inferred relations: %d added, %d variant slugs have a missing base (reviewed)",

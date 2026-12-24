@@ -120,35 +120,49 @@ def test_slug_for_ambiguous_variants():
 
 
 def test_multi_attribute_uses_first_non_unknown(tmp_path):
-    """digi-api 把 Unknown 排在前面时，应取后一个真实属性（§64 多属性）."""
+    """digi-api lists Unknown first even when a real attribute follows; the
+    adapter must pick Data and the merged canonical attribute is 'data'."""
+    from pipeline.sources.dapi import DapiAdapter
 
-    rec = SourceDigimon(
-        source="dapi", source_id="1",
-        names=[SourceName("Shoutmon", "en", status="community", source="dapi")],
-        extra={},
-    )
-    rec.attribute_raw = None
-    # simulate the store picking non-unknown attribute: check parse path
-    from pipeline.core.enums import parse_attribute
+    rec = DapiAdapter()._to_record({
+        "id": 1, "name": "Shoutmon",
+        "attributes": [{"attribute": "Unknown"}, {"attribute": "Data"}],
+        "types": [{"type": "Reptile"}],
+    })
+    assert rec.attribute_raw == "Data"
+    conn = connect(tmp_path / "attr.sqlite")
+    create_schema(conn)
+    CanonicalStore(conn).upsert_entity(MatchedEntity(canonical_slug="shoutmon", records=[rec]))
+    conn.commit()
+    row = conn.execute(
+        "SELECT attribute, attribute_raw FROM digimon WHERE canonical_slug='shoutmon'"
+    ).fetchone()
+    conn.close()
+    assert row["attribute"] == "data" and row["attribute_raw"] == "Data"
 
-    assert parse_attribute("Unknown") == parse_attribute("None")
-    assert parse_attribute("Data").value == "data"
-    assert parse_attribute("Unknown").value == "unknown"
 
-
-def test_multi_type_conflict_recorded(tmp_path):
-    """两源对类型给出不同主类型 → 不静默，写入 data_conflict."""
+def test_multi_type_from_two_sources_both_preserved_and_level_conflict_recorded(tmp_path):
+    """Two sources give different types: both M2M type rows are kept (no silent
+    drop). Level disagreement is a real conflict and is recorded in data_conflict
+    (types are not part of the level/attribute conflict priority policy)."""
     conn = connect(tmp_path / "c.sqlite")
     create_schema(conn)
-    dapi = _rec("dapi", "1", "Agumon", level="Child", attr="Vaccine")
-    official = _rec("official", "agumon", "Agumon", level="Adult", attr="Vaccine", is_official=True)
+    dapi = _rec("dapi", "1", "Agumon", level="Child", attr="Vaccine", types=("Reptile",))
+    official = _rec("official", "agumon", "Agumon", level="Adult", attr="Vaccine",
+                    types=("Dinosaur",), is_official=True)
     entity = MatchedEntity(canonical_slug="agumon", records=[dapi, official])
     CanonicalStore(conn).upsert_entity(entity)
     conn.commit()
+    types = {r["name"] for r in conn.execute(
+        "SELECT t.name FROM digimon_type dt JOIN type t ON t.id=dt.type_id "
+        "WHERE dt.digimon_id=1"
+    )}
+    assert types == {"Reptile", "Dinosaur"}
     conflicts = conn.execute(
         "SELECT field, value_a, value_b FROM data_conflict"
     ).fetchall()
-    assert any(r["field"] == "level" for r in conflicts)
+    assert [r["field"] for r in conflicts] == ["level"]
+    assert {conflicts[0]["value_a"], conflicts[0]["value_b"]} == {"child", "adult"}
 
 
 def test_no_level_special_entity(tmp_path):

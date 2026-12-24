@@ -63,6 +63,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  integrity:     {'ok' if info.get('integrity_ok') else 'FAILED'}")
     existing = list_backups()
     print(f"  backups now:   {len(existing)} (newest first: {[p.name for p in existing[:5]]})")
+    if not info.get("integrity_ok"):
+        print("ERROR: backup integrity check failed", file=sys.stderr)
+        return 1
     return 0
 
 

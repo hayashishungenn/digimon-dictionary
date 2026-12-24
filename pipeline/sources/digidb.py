@@ -168,12 +168,16 @@ def import_game_stats(conn, digidb_records: list[SourceDigimon]) -> int:
                 digimon_id = slug_ids.get(target_slug)
         if digimon_id is None:
             skipped += 1
+            from pipeline.merge.store import review_fingerprint
+
+            reason = f"digidb record '{en}' could not be matched to a canonical digimon"
+            detail = {"source": "digidb", "source_id": rec.source_id, "name": en}
             conn.execute(
-                """INSERT OR IGNORE INTO manual_review_queue(entity_type, entity_id, reason, detail)
-                   VALUES('game_digimon_stats', NULL, ?, ?)""",
-                [f"digidb record '{en}' could not be matched to a canonical digimon",
-                 json.dumps({"source": "digidb", "source_id": rec.source_id, "name": en},
-                             ensure_ascii=False)],
+                """INSERT OR IGNORE INTO manual_review_queue
+                   (entity_type, entity_id, reason, detail, fingerprint)
+                   VALUES('game_digimon_stats', NULL, ?, ?, ?)""",
+                [reason, json.dumps(detail, ensure_ascii=False),
+                 review_fingerprint("game_digimon_stats", None, reason, detail)],
             )
             continue
 

@@ -10,9 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from pipeline.core import naming
@@ -55,12 +57,44 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _safe_int_id(value: str | None) -> int | None:
+    """ASCII-only, 64-bit-bounded external id (unicode digits / huge strings -> None)."""
+    if not value or len(value) > 19 or not (value.isascii() and value.isdigit()):
+        return None
+    parsed = int(value)
+    return parsed if parsed <= 2**63 - 1 else None
+
+
+def review_fingerprint(entity_type: str, entity_id: int | None, reason: str, detail: Any) -> str:
+    """Stable SHA-256 fingerprint for manual_review_queue dedup/suppression.
+
+    Distinct queue writers (CanonicalStore.queue_review, infer_relations,
+    import_game_stats) share this formula so the same problem maps to one row
+    regardless of which path queued it.
+    """
+    canonical = json.dumps(detail, ensure_ascii=False, default=str, sort_keys=True)
+    return hashlib.sha256(
+        f"{entity_type}|{entity_id}|{reason}|{canonical}".encode()
+    ).hexdigest()
+
+
+def _name_status_rank(status: str | None) -> int:
+    """Status priority; an unknown SourceName.status must never abort a merge."""
+    if not status:
+        return _STATUS_RANK.get(NameStatus.UNVERIFIED, 0)
+    try:
+        return _STATUS_RANK.get(NameStatus(status), 0)
+    except ValueError:
+        logger.warning("unknown name status %r; treating as unverified", status)
+        return _STATUS_RANK.get(NameStatus.UNVERIFIED, 0)
+
+
 def _pick_name(names: list[SourceName], language: str) -> SourceName | None:
     """Pick the best name for a language by status priority."""
     candidates = [n for n in names if n.language == language and n.value and n.value.strip()]
     if not candidates:
         return None
-    candidates.sort(key=lambda n: _STATUS_RANK.get(NameStatus(n.status) if n.status else NameStatus.UNVERIFIED, 0), reverse=True)
+    candidates.sort(key=lambda n: _name_status_rank(n.status), reverse=True)
     return candidates[0]
 
 
@@ -76,6 +110,11 @@ class CanonicalStore:
     def __init__(self, conn: sqlite3.Connection, *, run_id: str | None = None) -> None:
         self.conn = conn
         self.run_id = run_id  # provenance rows record which sync run wrote them (P1-2)
+        # Lazy index of cached main images: digimon_id -> cache-relative path.
+        # Built once per store from a single sorted directory scan instead of
+        # globbing the whole cache root for every entity (O(N*M) -> O(M+N)).
+        self._image_index: dict[int, str] | None = None
+        self._image_cache_root: Path | None = None
 
     # ------------------------------------------------------------------ helpers
     def _lookup_type(self, name: str) -> int | None:
@@ -404,7 +443,11 @@ class CanonicalStore:
         level_2 = next((r.extra.get("level_2") for r in entity.records if r.extra.get("level_2")), None)
 
         # external ids
-        dapi_id = next((int(r.source_id) for r in entity.records if r.source == "dapi" and r.source_id.isdigit()), None)
+        dapi_id = next(
+            (parsed for r in entity.records if r.source == "dapi"
+             and (parsed := _safe_int_id(r.source_id)) is not None),
+            None,
+        )
         wikimon_title = next((r.source_id for r in entity.records if r.source == "wikimon"), None)
         official_slug = next((r.source_id for r in entity.records if r.source == "official"), None)
         digimons_net_slug = next((r.source_id for r in entity.records if r.source == "digimons_net"), None)
@@ -667,6 +710,29 @@ class CanonicalStore:
                 )
             self._prov("digimon", digimon_id, f"profile_{lang}", rec, value=text)
 
+    def _cached_main_rel(self, cache_root: Path, digimon_id: int, to_rel: Callable) -> str | None:
+        """Deterministic cache-relative main-image path for `digimon_id`, or None.
+
+        The whole cache root is scanned once and indexed by id (sorted file
+        names), so choosing among multiple files is deterministic and a large
+        cache is not re-globbed once per entity.
+        """
+        if self._image_index is None or self._image_cache_root != cache_root:
+            index: dict[int, str] = {}
+            try:
+                for f in sorted(cache_root.iterdir(), key=lambda p: p.name):
+                    if not f.is_file():
+                        continue
+                    m = re.match(r"digi_(\d{5})_", f.name)
+                    if not m:
+                        continue
+                    index.setdefault(int(m.group(1)), to_rel(cache_root, f))
+            except OSError:
+                pass
+            self._image_index = index
+            self._image_cache_root = cache_root
+        return self._image_index.get(digimon_id)
+
     def _merge_image(self, digimon_id: int, rec: SourceDigimon) -> None:
         if not rec.image_url:
             return
@@ -678,13 +744,9 @@ class CanonicalStore:
         from pipeline.core.images import cache_root_for, to_cache_relative
 
         cache_root = cache_root_for(None, conn=self.conn)
-        try:
-            for f in cache_root.glob(f"digi_{digimon_id:05d}_*"):
-                local = to_cache_relative(cache_root, f)
-                status = "downloaded"
-                break
-        except OSError:
-            pass
+        local = self._cached_main_rel(cache_root, digimon_id, to_cache_relative)
+        if local:
+            status = "downloaded"
         self.conn.execute(
             """INSERT INTO digimon_image
                (digimon_id, image_type, remote_url, source_page, local_path, download_status)
@@ -812,9 +874,15 @@ class CanonicalStore:
             if value is not None else None
         )
         self.conn.execute(
-            """INSERT OR IGNORE INTO provenance
+            """INSERT INTO provenance
                (entity_type, entity_id, field, source, source_url, retrieved_at, confidence, value_hash, run_id)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(entity_type, entity_id, field, source) DO UPDATE SET
+                   source_url  = COALESCE(excluded.source_url, provenance.source_url),
+                   retrieved_at = excluded.retrieved_at,
+                   confidence  = excluded.confidence,
+                   value_hash  = excluded.value_hash,
+                   run_id      = excluded.run_id""",
             [entity_type, entity_id, field, source, url, _now(), "high", value_hash, self.run_id],
         )
 
@@ -870,9 +938,7 @@ class CanonicalStore:
         # canonical detail) so the same problem re-queued on a rebuild does not
         # duplicate, and a resolved/wontfix decision suppresses regeneration.
         # The partial unique index on fingerprint enforces this in the DB.
-        canonical = json.dumps(detail, ensure_ascii=False, default=str, sort_keys=True)
-        fp_src = f"{entity_type}|{entity_id}|{reason}|{canonical}"
-        fingerprint = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()
+        fingerprint = review_fingerprint(entity_type, entity_id, reason, detail)
         # NOTE: the fingerprint index is partial (WHERE fingerprint IS NOT
         # NULL), so SQLite cannot use the ``ON CONFLICT(fingerprint)`` arbiter
         # (it requires an index whose predicate the statement can prove, and

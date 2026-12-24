@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_and_write(db_path, reports_dir=reports_dir)
     report_path = reports_dir / "data-quality.json"
     if args.json_path:
+        args.json_path.parent.mkdir(parents=True, exist_ok=True)
         args.json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), "utf-8")
     _refresh_manifest_report_hash(db_path, report_path, report)
     ic = report["issue_counts"]

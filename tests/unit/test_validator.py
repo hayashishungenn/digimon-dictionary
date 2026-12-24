@@ -51,12 +51,20 @@ def test_conflict_records_real_sources_and_reason(tmp_path):
     ).fetchall()
     by_field = {r["field"]: r for r in conflicts}
     assert set(by_field) == {"level", "attribute"}
+    expected = {"level": "adult", "attribute": "virus"}
     for field in ("level", "attribute"):
         c = by_field[field]
-        assert c["source_a"] in ("dapi", "official")
-        assert c["source_id_a"] in ("1", "agumon")
-        assert c["source_b"] in ("dapi", "official")
-        assert c["value_a"] != c["value_b"]
+        # exact (source, source_id, value) pairing on both sides — no mix-ups
+        assert c["source_a"] != c["source_b"]
+        sides = {
+            (c["source_a"], c["source_id_a"], c["value_a"]),
+            (c["source_b"], c["source_id_b"], c["value_b"]),
+        }
+        assert sides == {
+            ("dapi", "1", "child" if field == "level" else "vaccine"),
+            ("official", "agumon", "adult" if field == "level" else "virus"),
+        }
+        assert c["chosen_value"] == expected[field]
         assert c["chosen_source"] == "official"
         assert c["review_status"] == "auto"
         assert "source priority" in c["resolution"]
@@ -484,3 +492,38 @@ def test_validate_data_custom_reports_dir_leaves_manifest(tmp_path, monkeypatch)
     assert (custom / "data-quality.json").exists()
     assert read_manifest(mpath)["report_sha256"] == "original"
     assert not (db.parent / "reports" / "data-quality.json").exists()
+
+
+def test_verify_samples_read_only_and_rejects_negative_n(tmp_path, monkeypatch):
+    import hashlib
+
+    import scripts.verify_samples as vs
+
+    db = tmp_path / "ro.sqlite"
+    conn = connect(db)
+    create_schema(conn)
+    conn.execute("INSERT INTO digimon(id, canonical_slug, name_en) VALUES(1,'agumon','Agumon')")
+    conn.commit()
+    conn.close()
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    monkeypatch.setattr(vs, "FIXED", [])
+    assert vs.main(["--db", str(db), "--n", "0"]) == 0
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+    assert vs.main(["--db", str(db), "--n", "-1"]) == 2
+
+
+def test_validate_data_custom_json_path_creates_parent(tmp_path):
+    import scripts.validate_data as vd
+
+    db = tmp_path / "v.sqlite"
+    conn = connect(db)
+    create_schema(conn)
+    _upsert(conn, "agumon", _rec("dapi", "1", "Agumon"))
+    CanonicalStore(conn).rebuild_fts()
+    conn.execute("INSERT INTO snapshot(snapshot_date, official_count, extended_count, total_count) VALUES('2026-01-01',0,1,1)")
+    conn.commit()
+    conn.close()
+    out = tmp_path / "nested" / "deeper" / "report.json"
+    assert vd.main(["--db", str(db), "--json", str(out),
+                    "--reports-dir", str(tmp_path / "reports")]) == 0
+    assert out.exists()

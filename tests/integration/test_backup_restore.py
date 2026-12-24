@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from pipeline.core.backup import (
+    BACKUP_MANIFEST,
     CORE_FILES,
     BackupError,
     create_backup,
@@ -540,3 +541,250 @@ def test_restore_rolls_back_including_conflicts_manual_review(live_db, tmp_path,
     assert conflicts_target.read_text("utf-8") == "ORIG-CONFLICTS"
     assert review_target.read_text("utf-8") == "ORIG-REVIEW"
     assert not list(live_dir.glob("*.rollback"))
+
+
+# ---------------------------------------------------------------------------
+# Helium P0/P1: rollback dirs are private/typed/reverse-ordered; images
+# restore repeatedly; failed rollbacks retain recoverable copies and report.
+# ---------------------------------------------------------------------------
+def _with_images_backup(tmp_path, live_db, *, name: str, files: dict[str, bytes]) -> Path:
+    images = tmp_path / f"src_images_{name}"
+    for rel, data in files.items():
+        p = images / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    out = tmp_path / "backups" / name
+    create_backup(
+        db_path=live_db, out_dir=out, with_images=True, images_dir=images,
+        state_path=tmp_path / ".sync_state.json",
+        manifest_path=tmp_path / ".publish_manifest.json",
+        reports_dir=tmp_path / "reports",
+    )
+    return out
+
+
+def test_restore_with_images_twice_consecutive_and_user_dirs_untouched(tmp_path, live_db):
+    """Two consecutive with-images restores to the same target both succeed;
+    no rollback/staging residue remains and pre-existing user directories with
+    legacy rollback-like names are never touched."""
+    b1 = _with_images_backup(tmp_path, live_db, name="img-v1",
+                             files={"a.png": b"img-a-v1", "thumbs/a.png": b"thumb-v1"})
+    b2 = _with_images_backup(tmp_path, live_db, name="img-v2",
+                             files={"a.png": b"img-a-v2", "thumbs/a.png": b"thumb-v2"})
+    target_dir = tmp_path / "live"
+    target_dir.mkdir()
+    # user-owned decoys that the old fixed-name design would have clobbered
+    decoy_dir = target_dir / "images.rollback"
+    decoy_dir.mkdir()
+    (decoy_dir / "keep.txt").write_text("user data", "utf-8")
+    decoy_tmp = target_dir / "images.restore.tmp"
+    decoy_tmp.mkdir()
+    (decoy_tmp / "keep.txt").write_text("user tmp", "utf-8")
+
+    db_target = target_dir / "digidex.sqlite"
+    restore_backup(b1, db_path=db_target)
+    assert (target_dir / "images" / "a.png").read_bytes() == b"img-a-v1"
+    assert (target_dir / "images" / "thumbs" / "a.png").read_bytes() == b"thumb-v1"
+
+    restore_backup(b2, db_path=db_target)
+    assert (target_dir / "images" / "a.png").read_bytes() == b"img-a-v2"
+    assert (target_dir / "images" / "thumbs" / "a.png").read_bytes() == b"thumb-v2"
+    assert db_hash(db_target) == db_hash(b2 / CORE_FILES["database"])
+
+    # decoys untouched; no private rollback/staging leftovers
+    assert (decoy_dir / "keep.txt").read_text("utf-8") == "user data"
+    assert (decoy_tmp / "keep.txt").read_text("utf-8") == "user tmp"
+    assert not list(target_dir.glob(".digidex-rollback-*"))
+    assert not list(target_dir.glob(".*.restore-*.tmp"))
+
+
+def test_restore_mid_commit_failure_rolls_back_images_and_db(tmp_path, live_db, monkeypatch, caplog):
+    import logging as _logging
+    import shutil
+
+    backup = _with_images_backup(tmp_path, live_db, name="new-img",
+                                 files={"a.png": b"NEW-IMG", "thumbs/a.png": b"NEW-THUMB"})
+    live_dir = tmp_path / "live"
+    (live_dir / "images" / "thumbs").mkdir(parents=True)
+    db_target = live_dir / "digidex.sqlite"
+    shutil.copy2(live_db, db_target)
+    before_db = db_hash(db_target)
+    img_target = live_dir / "images"
+    (img_target / "a.png").write_bytes(b"OLD-IMG")
+    (img_target / "thumbs" / "a.png").write_bytes(b"OLD-THUMB")
+
+    real_replace = os.replace
+    failed = {"n": 0}
+
+    def failing_replace(src, dst):
+        if os.path.normcase(os.path.abspath(str(dst))) == os.path.normcase(os.path.abspath(str(img_target))) \
+                and failed["n"] == 0:
+            failed["n"] += 1
+            raise OSError("simulated failure committing images dir")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with caplog.at_level(_logging.WARNING), pytest.raises(OSError):
+        restore_backup(backup, db_path=db_target)
+
+    # DB and old images both returned to the original snapshot, reverse order
+    assert db_hash(db_target) == before_db
+    assert (img_target / "a.png").read_bytes() == b"OLD-IMG"
+    assert (img_target / "thumbs" / "a.png").read_bytes() == b"OLD-THUMB"
+    assert not list(live_dir.glob(".digidex-rollback-*"))
+    assert not list(live_dir.glob(".*.restore-*.tmp"))
+    assert "rolled back" in caplog.text
+
+
+def test_commit_with_rollback_handles_mixed_file_dir_and_new_targets(tmp_path, monkeypatch, caplog):
+    """Direct commit: existing dir + existing file + new dir; failure on the
+    last item rolls everything back in reverse order."""
+    import logging as _logging
+
+    from pipeline.core.backup import _commit_with_rollback
+
+    live = tmp_path / "live"
+    live.mkdir()
+    old_dir = live / "images"
+    (old_dir / "thumbs").mkdir(parents=True)
+    (old_dir / "a.png").write_bytes(b"OLD-DIR")
+    old_file = live / "state.json"
+    old_file.write_bytes(b"OLD-FILE")
+    new_target = live / "brandnew"
+    fail_target = live / "zz-fail.txt"
+
+    stage = tmp_path / "stage"
+    (stage / "newdir").mkdir(parents=True)
+    (stage / "newdir" / "a.png").write_bytes(b"NEW-DIR")
+    (stage / "newstate.json").write_bytes(b"NEW-FILE")
+    (stage / "brandnew").mkdir(parents=True)
+    (stage / "brandnew" / "x.txt").write_bytes(b"NEW-NEW")
+    (stage / "z.txt").write_bytes(b"Z")
+
+    staged = [
+        (stage / "newdir", old_dir),
+        (stage / "newstate.json", old_file),
+        (stage / "brandnew", new_target),
+        (stage / "z.txt", fail_target),
+    ]
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        if os.path.normcase(os.path.abspath(str(dst))) == os.path.normcase(os.path.abspath(str(fail_target))):
+            raise OSError("simulated failure on zz-fail")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with caplog.at_level(_logging.WARNING), pytest.raises(OSError):
+        _commit_with_rollback(staged)
+
+    assert (old_dir / "a.png").read_bytes() == b"OLD-DIR"
+    assert (old_dir / "thumbs").is_dir()
+    assert old_file.read_bytes() == b"OLD-FILE"
+    assert not new_target.exists()
+    assert not fail_target.exists()
+    assert "rolled back" in caplog.text
+    assert not list(live.glob(".digidex-rollback-*"))
+
+
+def test_commit_rollback_failure_retains_recoverable_copies_and_reports(tmp_path, monkeypatch, caplog):
+    import logging as _logging
+
+    from pipeline.core.backup import _commit_with_rollback
+
+    live = tmp_path / "live"
+    live.mkdir()
+    t1 = live / "one.json"
+    t2 = live / "two.json"
+    t1.write_bytes(b"ORIG-ONE")
+    t2.write_bytes(b"ORIG-TWO")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "one.json").write_bytes(b"NEW-ONE")
+    (stage / "two.json").write_bytes(b"NEW-TWO")
+    staged = [(stage / "one.json", t1), (stage / "two.json", t2)]
+    real_replace = os.replace
+    commit_failed = {"n": 0}
+    rollback_failed = {"n": 0}
+
+    def failing_replace(src, dst):
+        dst_s = os.path.normcase(os.path.abspath(str(dst)))
+        if dst_s == os.path.normcase(os.path.abspath(str(t2))) and commit_failed["n"] == 0:
+            commit_failed["n"] += 1
+            raise OSError("simulated commit failure on two.json")
+        # make restoring one.json's original fail during rollback
+        if dst_s == os.path.normcase(os.path.abspath(str(t1))) and "orig-" in os.path.basename(str(src)) \
+                and rollback_failed["n"] == 0:
+            rollback_failed["n"] += 1
+            raise OSError("simulated rollback failure for one.json")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with caplog.at_level(_logging.ERROR), pytest.raises(BackupError) as excinfo:
+        _commit_with_rollback(staged)
+
+    msg = str(excinfo.value)
+    assert "rollback was incomplete" in msg and ".digidex-rollback-" in msg
+    assert "rollback FAILED" in caplog.text
+    # the recoverable original of one.json is retained under our rollback dir
+    roots = list(live.glob(".digidex-rollback-*"))
+    assert len(roots) == 1
+    retained = list(roots[0].glob("orig-*-one.json"))
+    assert len(retained) == 1 and retained[0].read_bytes() == b"ORIG-ONE"
+    # two.json's original was restored
+    assert t2.read_bytes() == b"ORIG-TWO"
+
+
+def test_create_backup_refuses_while_sync_lock_held(tmp_path, live_db, monkeypatch):
+    from pipeline.core.lock import SyncLock, db_lock_path
+
+    out = tmp_path / "backups" / "locked"
+    with SyncLock(db_lock_path(live_db)):
+        with pytest.raises(BackupError, match="sync in progress"):
+            create_backup(db_path=live_db, out_dir=out,
+                          state_path=tmp_path / ".sync_state.json",
+                          manifest_path=tmp_path / ".publish_manifest.json",
+                          reports_dir=tmp_path / "reports")
+    assert not out.exists()
+    # lock released -> backup works
+    create_backup(db_path=live_db, out_dir=out,
+                  state_path=tmp_path / ".sync_state.json",
+                  manifest_path=tmp_path / ".publish_manifest.json",
+                  reports_dir=tmp_path / "reports")
+    assert (out / BACKUP_MANIFEST).exists()
+
+
+def test_prune_keep_zero_keeps_the_new_backup(tmp_path, live_db):
+    root = tmp_path / "backups"
+    for i in range(3):
+        create_backup(db_path=live_db, out_dir=root / f"backup-{i}",
+                      state_path=tmp_path / ".sync_state.json",
+                      manifest_path=tmp_path / ".publish_manifest.json",
+                      reports_dir=tmp_path / "reports")
+    create_backup(db_path=live_db, out_dir=root / "backup-new",
+                  state_path=tmp_path / ".sync_state.json",
+                  manifest_path=tmp_path / ".publish_manifest.json",
+                  reports_dir=tmp_path / "reports", keep=0)
+    assert [p.name for p in list_backups(root)] == ["backup-new"]
+
+
+def test_validate_backup_bad_json_is_backup_error(tmp_path, live_db):
+    backup = _backup(live_db, tmp_path)
+    (backup / BACKUP_MANIFEST).write_text("{not json", "utf-8")
+    with pytest.raises(BackupError, match="unreadable backup manifest"):
+        validate_backup(backup)
+
+
+def test_backup_local_returns_nonzero_when_integrity_fails(tmp_path, live_db, monkeypatch):
+    import scripts.backup_local as bl
+
+    out = tmp_path / "fake-backup"
+    out.mkdir()
+    (out / "backup.json").write_text("{}", "utf-8")
+    monkeypatch.setattr(bl, "DB_PATH", live_db)
+    monkeypatch.setattr(bl, "create_backup", lambda **kw: out)
+    monkeypatch.setattr(bl, "inspect_backup", lambda o: {"integrity_ok": False})
+    monkeypatch.setattr(bl, "list_backups", lambda *a, **k: [out])
+    assert bl.main([]) == 1
+    monkeypatch.setattr(bl, "inspect_backup", lambda o: {"integrity_ok": True})
+    assert bl.main([]) == 0

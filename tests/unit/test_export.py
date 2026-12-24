@@ -40,7 +40,7 @@ def test_json_export_covers_all_domains(fixture):
         assert key in data, key
 
     agumon = next(d for d in data["digimon"] if d["canonical_slug"] == "agumon")
-    assert agumon["aliases"] or True
+    assert isinstance(agumon["aliases"], list)
     assert "skills" in agumon and "evolves_to" in agumon and "images" in agumon
     assert agumon["evolves_to"]  # agumon -> greymon edge
     assert "relations" in data and data["relations"]  # wargreymon -> agumon
@@ -62,11 +62,12 @@ def test_json_is_rereadable_and_no_nplus1(fixture, monkeypatch):
     monkeypatch.setattr(export, "connect", traced_connect)
     export.export_dataset(out, ["json"])
 
-    # the N+1 signature is a per-digimon "WHERE <join>.<fk>=?" query — the
-    # batched export must never issue one
-    nplus1 = [q for q in calls if q and "WHERE digimon_id = ?" in q or
-              "WHERE ds.digimon_id=?" in q or "WHERE df.digimon_id=?" in q or
-              "WHERE dg.digimon_id=?" in q]
+    # the N+1 signature is a per-digimon "WHERE [alias.]digimon_id = ?" query —
+    # the batched export must never issue one (whitespace-tolerant, None-safe)
+    import re
+
+    nplus1_pattern = re.compile(r"WHERE\s+(?:d[sfg]\.)?digimon_id\s*=\s*\?")
+    nplus1 = [q for q in calls if q and nplus1_pattern.search(q)]
     assert not nplus1, f"N+1 queries found: {nplus1}"
 
     data = json.loads((out / "digimon.json").read_text("utf-8"))
@@ -141,3 +142,34 @@ def test_export_missing_db_creates_no_file(tmp_path):
     assert not list(tmp_path.glob("absent.sqlite*"))
     assert export.main(["--db", str(missing), "--out", str(out)]) == 2
     assert not missing.exists()
+
+
+def test_export_includes_alias_rows(tmp_path):
+    """Non-vacuous alias check: a real alias row lands in the exported digimon."""
+    from tests.conftest import build_fixture_db
+
+    db = tmp_path / "alias.sqlite"
+    conn = build_fixture_db(db)
+    did = conn.execute("SELECT id FROM digimon WHERE canonical_slug='agumon'").fetchone()[0]
+    conn.execute(
+        "INSERT INTO digimon_alias(digimon_id, alias, language, alias_type, source, verified) "
+        "VALUES(?, 'Agu', 'en', 'official', 'test', 1)",
+        [did],
+    )
+    conn.commit()
+    conn.close()
+    out = tmp_path / "out"
+    export.export_dataset(out, ["json"], db)
+    data = json.loads((out / "digimon.json").read_text("utf-8"))
+    agumon = next(d for d in data["digimon"] if d["canonical_slug"] == "agumon")
+    assert [a["alias"] for a in agumon["aliases"]] == ["Agu"]
+
+
+def test_review_conflicts_markdown_separator_matches_header_columns(fixture):
+    _, tmp = fixture
+    out = tmp / "report.md"
+    assert rc.main(["--out", str(out)]) == 0
+    lines = out.read_text("utf-8").splitlines()
+    header = next(line for line in lines if line.startswith("| 数码兽 |"))
+    sep = lines[lines.index(header) + 1]
+    assert header.count("|") == sep.count("|")

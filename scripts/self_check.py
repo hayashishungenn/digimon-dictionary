@@ -63,6 +63,8 @@ def run_diagnose_step(name: str, command: list[str], cwd: Path) -> bool:
             env=environment,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except OSError as error:
         print(f"ERROR: {error}")
@@ -88,6 +90,8 @@ def run_diagnose_step(name: str, command: list[str], cwd: Path) -> bool:
         return False
     required = {
         "quality_report_matches_db": report.get("quality_report_matches_db"),
+        "database_exists": (report.get("database") or {}).get("exists"),
+        "integrity_ok": (report.get("database") or {}).get("integrity_ok"),
         "manifest_present": consistency.get("manifest_present"),
         "state_committed": consistency.get("state_committed"),
         "database_sha256_matches_db": consistency.get("database_sha256_matches_db"),
@@ -134,8 +138,10 @@ def main() -> int:
     npm = executable("npm") if not args.python_only else ""
 
     gate = args.gate or "hermetic"
-    if args.all:
-        gate = "realdb" if gate == "hermetic" else gate
+    if (args.all or args.realdb) and gate == "hermetic":
+        # --realdb/--all must not run against the real DB while skipping the
+        # realdb-tier diagnose step; promote the gate consistently.
+        gate = "realdb"
     real_db = root / "data" / "digidex.sqlite"
     db_present = real_db.exists()
     print(f"\n=== gate: {gate} (real DB {'present' if db_present else 'absent'}) ===")

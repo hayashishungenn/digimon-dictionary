@@ -16,8 +16,19 @@ _s2t = OpenCC("s2t")
 
 # Punctuation characters removed when building a search key.
 _PUNCT_RE = re.compile(r"[\s\-_:/\\()（）\[\]【】.,・·~～'\"`“”‘’]+")
-# X-Antibody spellings normalized to a single token.
-_XAB_RE = re.compile(r"\b(x[\s\-_]*antibody|xa?b?)\b", re.IGNORECASE)
+# X-Antibody spellings normalized to a single token:
+#   - full spellings: "X-Antibody" / "X Antibody" / "X_antibody" / "Xantibody"
+#   - CJK spellings:  "X抗体" (consumed whole, so 亚古兽X抗体 == 亚古兽X)
+#   - trailing marker: a standalone trailing "X" as used by official/CJK names
+#     ("Agumon X", "亚古兽X", "亚古兽（黑）X", "Metal Greymon (Blue) X").
+# Deliberately NOT matched: short words "xa"/"xb"/"xab"; hyphen-joined acronyms
+# such as "Death-X-DORUgamon"; suffix codes like DX/GX/EX/XV/XT/XW/Xros.
+_XAB_RE = re.compile(
+    r"x[\s\-_]*antibody"
+    r"|x\s*抗体"
+    r"|(?<![A-Za-z0-9])x(?=\s*[)\]]*\s*$)",
+    re.IGNORECASE,
+)
 
 
 def to_simplified(text: str) -> str:

@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import logging
 import os
+import secrets
 import struct
 from pathlib import Path
 
@@ -66,11 +67,20 @@ def _write_thumbnail(src: Path, dst: Path) -> None:
     failure can never corrupt the original artwork."""
     from PIL import Image, UnidentifiedImageError
 
+    # Write to a unique sibling temp file, then atomically replace: a crash
+    # mid-save can never leave a truncated PNG at the final thumbnail path.
+    tmp = dst.with_name(f".{dst.name}.{secrets.token_hex(4)}.tmp")
     try:
         with Image.open(src) as im:
             im.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
-            im.save(dst, format="PNG", optimize=True)
+            im.save(tmp, format="PNG", optimize=True)
+        os.replace(tmp, dst)
     except (UnidentifiedImageError, OSError, ValueError) as exc:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
         raise OSError(f"thumbnail failed for {src.name}: {exc}") from exc
 
 
@@ -95,10 +105,10 @@ def _content_type_allowed(content_type: str | None) -> bool:
 
 
 def _image_dimensions(data: bytes) -> tuple[int, int] | None:
-    """Best-effort (width, height) for PNG/JPEG/GIF/WebP from their headers.
+    """Best-effort (width, height) for PNG/JPEG/GIF/WebP/BMP/AVIF bytes.
 
-    Returns None when the bytes do not parse as one of these formats — used to
-    catch truncated/corrupt downloads before they are written to disk.
+    Returns None when the bytes do not parse as an image — used to catch
+    truncated/corrupt downloads before they are written to disk.
     """
     try:
         if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
@@ -107,6 +117,13 @@ def _image_dimensions(data: bytes) -> tuple[int, int] | None:
         if data[:3] == b"GIF" and len(data) >= 10:
             w, h = struct.unpack("<HH", data[6:10])
             return int(w), int(h)
+        if data[:2] == b"BM":
+            if len(data) >= 26 and data[14:18] == b"\x0c\x00\x00\x00":
+                w, h = struct.unpack("<HH", data[18:22])  # BITMAPCOREHEADER
+                return int(w), int(h)
+            if len(data) >= 26:
+                w, h = struct.unpack("<ii", data[18:26])  # BITMAPINFOHEADER
+                return abs(int(w)), abs(int(h))
         if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
             fmt = data[12:16]
             if fmt == b"VP8 ":
@@ -115,6 +132,10 @@ def _image_dimensions(data: bytes) -> tuple[int, int] | None:
             if fmt == b"VP8L" and len(data) >= 25:
                 bits = int.from_bytes(data[21:25], "little")
                 return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+            if fmt == b"VP8X" and len(data) >= 30:
+                w = 1 + int.from_bytes(data[24:27], "little")
+                h = 1 + int.from_bytes(data[27:30], "little")
+                return int(w), int(h)
         if data[:2] == b"\xff\xd8" and len(data) >= 4:
             # JPEG: scan segments for a SOF marker
             i = 2
@@ -130,7 +151,17 @@ def _image_dimensions(data: bytes) -> tuple[int, int] | None:
                 i += 2 + length
     except (struct.error, IndexError, ValueError):
         return None
-    return None
+    # Formats without a header branch here (e.g. AVIF) are delegated to Pillow
+    # when it can identify the bytes. Header-only test fixtures return above.
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            return int(im.size[0]), int(im.size[1])
+    except Exception:  # noqa: BLE001  (unidentified/truncated -> unparseable)
+        return None
 
 
 def _local_path(digimon_id: int, url: str) -> str:
@@ -200,10 +231,23 @@ def ensure_thumbnails(conn, *, force: bool = False, cache_root: Path | None = No
         thumb_rel_path = _thumbnail_local(digimon_id)
         dst = cache_root / thumb_rel_path
         try:
-            if not dst.exists() or force:
+            # Reuse an existing thumbnail only when it is a readable image;
+            # a 0-byte / truncated file left by an interrupted older run must be
+            # regenerated (otherwise it would stay "downloaded" forever).
+            regenerate = force or not dst.exists()
+            if not regenerate:
+                try:
+                    existing_ok = _image_dimensions(dst.read_bytes()) is not None
+                except OSError:
+                    existing_ok = False
+                if not existing_ok:
+                    regenerate = True
+            if regenerate:
                 _write_thumbnail(src, dst)
             data = dst.read_bytes()
             dims = _image_dimensions(data)
+            if dims is None:
+                raise OSError(f"thumbnail unreadable after write: {dst}")
             existing = conn.execute(
                 "SELECT id FROM digimon_image WHERE digimon_id=? AND image_type='thumbnail'",
                 [digimon_id],
@@ -256,88 +300,108 @@ def ensure_thumbnails(conn, *, force: bool = False, cache_root: Path | None = No
 
 def download_all(db_path: Path, *, limit: int | None = None, force: bool = False,
                  fetcher: Fetcher | None = None, cache_root: Path | None = None) -> tuple[int, int, int]:
-    """Download pending images. Returns (done, refused_by_policy, failed)."""
+    """Download pending images. Returns (done, refused_by_policy, failed).
+
+    ``force=True`` re-downloads every row (including rows already marked
+    'downloaded'); without --force only non-downloaded rows are considered.
+    """
     cache_root = cache_root or image_cache_root(db_path)
     conn = connect(db_path)
-    cache_root.mkdir(parents=True, exist_ok=True)
-    rows = conn.execute(
-        "SELECT id, digimon_id, remote_url, local_path FROM digimon_image "
-        "WHERE download_status != 'downloaded'"
-    ).fetchall()
-    if limit:
-        rows = rows[:limit]
-
     own_fetcher = fetcher is None
-    if fetcher is None:
-        fetcher = Fetcher(
-            rate_per_second=1.0,
-            max_concurrency=2,
-            # P0-1: the fetch cache belongs with THIS db, not the module default
-            cache_dir=db_path.parent / ".http_cache",
-            headers={"User-Agent": "DigiDex/0.1 (personal offline cache)"},
-        )
     done = 0
     refused = 0
     failed = 0
-    for row in rows:
-        url = row["remote_url"]
-        if not url:
-            continue
-        if _host_of(url) not in ALLOWED_IMAGE_HOSTS:
-            refused += 1
-            conn.execute(
-                "UPDATE digimon_image SET download_status='failed' WHERE id=?",
-                [row["id"]],
-            )
-            logger.warning("image host not allowed (skipped): %s", url)
-            continue
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        sql = "SELECT id, digimon_id, remote_url, local_path FROM digimon_image"
+        if not force:
+            sql += " WHERE download_status != 'downloaded'"
+        rows = conn.execute(sql).fetchall()
+        if limit:
+            rows = rows[:limit]
 
-        local_rel = _local_path(row["digimon_id"], url)
-        local = cache_root / local_rel
-        if local.exists() and not force:
-            # existing file — only trust it if it is a valid, non-empty image
-            if local.stat().st_size > 0 and _image_dimensions(local.read_bytes()) is not None:
+        if fetcher is None:
+            fetcher = Fetcher(
+                rate_per_second=1.0,
+                max_concurrency=2,
+                # P0-1: the fetch cache belongs with THIS db, not the module default
+                cache_dir=db_path.parent / ".http_cache",
+                headers={"User-Agent": "DigiDex/0.1 (personal offline cache)"},
+            )
+        for processed, row in enumerate(rows, start=1):
+            url = row["remote_url"]
+            if not url:
+                continue
+            if _host_of(url) not in ALLOWED_IMAGE_HOSTS:
+                refused += 1
                 conn.execute(
-                    "UPDATE digimon_image SET local_path=?, download_status='downloaded' WHERE id=?",
-                    [local_rel, row["id"]],
+                    "UPDATE digimon_image SET download_status='failed' WHERE id=?",
+                    [row["id"]],
+                )
+                logger.warning("image host not allowed (skipped): %s", url)
+                continue
+
+            local_rel = _local_path(row["digimon_id"], url)
+            local = cache_root / local_rel
+            if local.exists() and not force:
+                # existing file — only trust it if it is a valid, non-empty image
+                try:
+                    existing_valid = (
+                        local.stat().st_size > 0
+                        and _image_dimensions(local.read_bytes()) is not None
+                    )
+                except OSError:
+                    existing_valid = False
+                if existing_valid:
+                    conn.execute(
+                        "UPDATE digimon_image SET local_path=?, download_status='downloaded' WHERE id=?",
+                        [local_rel, row["id"]],
+                    )
+                    done += 1
+                    if processed % 50 == 0:
+                        conn.commit()
+                    continue
+                try:
+                    local.unlink()  # stale/corrupt/unreadable partial file — re-download
+                except OSError:
+                    pass
+
+            tmp = local.with_name(f".{local.name}.{secrets.token_hex(4)}.tmp")
+            try:
+                result = fetcher.get(url)
+                if result.status_code != 200:
+                    raise OSError(f"HTTP {result.status_code}")
+                if not _content_type_allowed(result.content_type):
+                    raise OSError(f"unexpected content type {result.content_type}")
+                if not result.content:
+                    raise OSError("empty body")
+                if _image_dimensions(result.content) is None:
+                    raise OSError("unparseable/truncated image")
+                tmp.write_bytes(result.content)
+                os.replace(tmp, local)
+                conn.execute(
+                    "UPDATE digimon_image SET local_path=?, sha256=?, download_status='downloaded' WHERE id=?",
+                    [local_rel, sha256_of(result.content), row["id"]],
                 )
                 done += 1
-                continue
-            local.unlink()  # stale/corrupt partial file — re-download
-
-        tmp = Path(f"{local}.tmp")
-        try:
-            result = fetcher.get(url)
-            if result.status_code != 200:
-                raise OSError(f"HTTP {result.status_code}")
-            if not _content_type_allowed(result.content_type):
-                raise OSError(f"unexpected content type {result.content_type}")
-            if not result.content:
-                raise OSError("empty body")
-            if _image_dimensions(result.content) is None:
-                raise OSError("unparseable/truncated image")
-            tmp.write_bytes(result.content)
-            os.replace(tmp, local)
-            conn.execute(
-                "UPDATE digimon_image SET local_path=?, sha256=?, download_status='downloaded' WHERE id=?",
-                [local_rel, sha256_of(result.content), row["id"]],
-            )
-            done += 1
-            if done % 50 == 0:
-                logger.info("downloaded %d images", done)
-        except Exception as exc:  # noqa: BLE001
-            failed += 1
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
-            logger.warning("image download failed %s: %s", url, exc)
-            conn.execute("UPDATE digimon_image SET download_status='failed' WHERE id=?", [row["id"]])
-    conn.commit()
-    conn.close()
-    if own_fetcher:
-        fetcher.close()
+                if done % 50 == 0:
+                    logger.info("downloaded %d images", done)
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                logger.warning("image download failed %s: %s", url, exc)
+                conn.execute("UPDATE digimon_image SET download_status='failed' WHERE id=?", [row["id"]])
+            if processed % 25 == 0:
+                conn.commit()
+        conn.commit()
+    finally:
+        conn.close()
+        if own_fetcher and fetcher is not None:
+            fetcher.close()
     logger.info("images: %d done, %d refused by policy, %d failed", done, refused, failed)
     return done, refused, failed
 
@@ -352,42 +416,57 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     # mirror sync_data._resolve_db_path: DIGIDEX_DB wins over the module default
     db_path = Path(os.environ.get("DIGIDEX_DB", str(DB_PATH)))
-    cache_root = image_cache_root(db_path)
-    done, refused, failed = download_all(db_path, limit=args.limit, force=args.force,
-                                         cache_root=cache_root)
-    logger.info("done: %d images cached under %s", done, cache_root)
-
-    conn = connect(db_path)
-    try:
-        enriched = backfill_metadata(conn, cache_root=cache_root)
-        logger.info("metadata backfilled for %d cached images", enriched)
-        derived = 0
-        thumb_failed = 0
-        if not args.no_thumbnails:
-            derived, thumb_failed = ensure_thumbnails(conn, force=args.force, cache_root=cache_root)
-            logger.info("thumbnails: %d derived, %d failed (%s)",
-                        derived, thumb_failed, thumbs_dir(cache_root))
-    finally:
-        conn.close()
-
-    # P0-2: the image pipeline modified the live DB (thumbnail rows / metadata),
-    # so refresh the manifest + report hashes to describe the new bytes (the
-    # sync image stage does the same; diagnose then reports full consistency).
-    from pipeline.core.manifest import stamp_db_hash
-
-    try:
-        stamp_db_hash(db_path)
-    except (OSError, ValueError) as exc:
-        logger.warning("could not refresh manifest/report hashes after image update: %s", exc)
-
-    if failed or refused or thumb_failed:
-        logger.error(
-            "image pipeline finished with %d failed, %d refused (policy) and %d thumbnail failures",
-            failed, refused, thumb_failed,
-        )
+    if not db_path.is_file():
+        logger.error("database not found: %s (run sync_data.py first)", db_path)
         return 1
-    logger.info("image pipeline ok: %d main + %d thumbnails under %s", done, derived, cache_root)
-    return 0
+    cache_root = image_cache_root(db_path)
+
+    def _pipeline() -> int:
+        done, refused, failed = download_all(db_path, limit=args.limit, force=args.force,
+                                             cache_root=cache_root)
+        logger.info("done: %d images cached under %s", done, cache_root)
+
+        conn = connect(db_path)
+        try:
+            enriched = backfill_metadata(conn, cache_root=cache_root)
+            logger.info("metadata backfilled for %d cached images", enriched)
+            derived = 0
+            thumb_failed = 0
+            if not args.no_thumbnails:
+                derived, thumb_failed = ensure_thumbnails(conn, force=args.force, cache_root=cache_root)
+                logger.info("thumbnails: %d derived, %d failed (%s)",
+                            derived, thumb_failed, thumbs_dir(cache_root))
+        finally:
+            conn.close()
+
+        # P0-2: the image pipeline modified the live DB (thumbnail rows / metadata),
+        # so refresh the manifest + report hashes to describe the new bytes (the
+        # sync image stage does the same; diagnose then reports full consistency).
+        from pipeline.core.manifest import stamp_db_hash
+
+        try:
+            stamp_db_hash(db_path)
+        except (OSError, ValueError) as exc:
+            logger.warning("could not refresh manifest/report hashes after image update: %s", exc)
+
+        if failed or refused or thumb_failed:
+            logger.error(
+                "image pipeline finished with %d failed, %d refused (policy) and %d thumbnail failures",
+                failed, refused, thumb_failed,
+            )
+            return 1
+        logger.info("image pipeline ok: %d main + %d thumbnails under %s", done, derived, cache_root)
+        return 0
+
+    # CLI writes the live DB: serialize with sync/restore/review writers.
+    from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
+
+    try:
+        with sync_lock(db_lock_path(db_path)):
+            return _pipeline()
+    except SyncLockError as exc:
+        logger.error("another sync/restore holds the database lock: %s", exc)
+        return 1
 
 
 if __name__ == "__main__":

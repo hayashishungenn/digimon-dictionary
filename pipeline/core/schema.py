@@ -97,10 +97,14 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
             [k["source"], k["alias_type"], k["verified"], k["id"]],
         )
     if drop_ids:
-        conn.execute(
-            f"DELETE FROM digimon_alias WHERE id IN ({','.join('?' * len(drop_ids))})",
-            drop_ids,
-        )
+        # Batch the id list: a legacy DB can hold more duplicate aliases than
+        # SQLite's bound-variable limit allows in a single IN (...).
+        for start in range(0, len(drop_ids), 500):
+            chunk = drop_ids[start:start + 500]
+            conn.execute(
+                f"DELETE FROM digimon_alias WHERE id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_alias_unique "
         "ON digimon_alias(digimon_id, alias, language)"
@@ -218,7 +222,7 @@ def _migrate_v6(conn: sqlite3.Connection) -> None:
             """INSERT INTO source_sync(source, run_id, source_updated_at, last_seen_at,
                started_at, finished_at, status, records, parsed_count, failed_count,
                raw_completeness, content_hash, payload_hash, error_summary)
-               SELECT source, run_id, source_updated_at, last_seen_at, started_at,
+               SELECT source, COALESCE(run_id, 'legacy'), source_updated_at, last_seen_at, started_at,
                finished_at, status, records, parsed_count, failed_count,
                raw_completeness, content_hash, payload_hash, error_summary
                FROM source_sync_old"""
@@ -744,6 +748,16 @@ def _backup_pre_migration(conn: sqlite3.Connection) -> None:
         pass
 
 
+def readonly_uri(db_path: str | Path) -> str:
+    """Percent-encoded SQLite read-only URI for any path.
+
+    Hand-built ``f"file:{path}?mode=ro"`` breaks on '#' (fragment), '?' (query),
+    '%' (escape) and spaces; ``Path.as_uri()`` percent-encodes the path properly
+    (``file:///D:/dir%20x/a%23b.sqlite``).
+    """
+    return Path(db_path).resolve().as_uri() + "?mode=ro"
+
+
 def connect(db_path: str | Path) -> sqlite3.Connection:
     """Open a SQLite connection with sane pragmas for read/write."""
     conn = sqlite3.connect(str(db_path))
@@ -757,7 +771,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
     """Open a SQLite connection in read-only mode (for the API)."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     return conn

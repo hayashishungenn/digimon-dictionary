@@ -173,8 +173,10 @@ def consistency_report(db_path: str | Path) -> dict:
     if manifest_present and db.exists():
         import sqlite3
 
+        from .schema import readonly_uri
+
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            conn = sqlite3.connect(readonly_uri(db), uri=True)
             try:
                 user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             finally:

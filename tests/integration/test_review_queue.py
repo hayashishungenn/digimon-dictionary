@@ -8,7 +8,6 @@ verifies the v7 -> v8 migration adds note + run_id without losing rows.
 from __future__ import annotations
 
 import csv
-import os
 
 import pytest
 
@@ -69,13 +68,24 @@ def env_db(monkeypatch, review_db):
     return review_db
 
 
-def _api_client(db):
-    os.environ["DIGIDEX_DB"] = str(db)
+@pytest.fixture
+def api_client(review_db, monkeypatch):
+    """Context-managed TestClient for the synthetic local fixture.
+
+    DIGIDEX_DB/DIGIDEX_ENV are set through monkeypatch (restored on teardown),
+    never by mutating os.environ globally, and TestClient runs its lifespan via
+    the `with` block. DIGIDEX_ENV=development models the explicit local-dev
+    configuration needed for the review write endpoint (default-deny tests
+    below override it).
+    """
+    monkeypatch.setenv("DIGIDEX_DB", str(review_db))
+    monkeypatch.setenv("DIGIDEX_ENV", "development")
     from fastapi.testclient import TestClient
 
     from apps.api.main import app
 
-    return TestClient(app)
+    with TestClient(app) as client:
+        yield client
 
 
 # ---------------------------------------------------------------------------
@@ -142,8 +152,8 @@ def test_resolve_requires_note_and_keeps_candidates(review_db):
 # ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
-def test_api_review_list_and_filters(review_db, monkeypatch):
-    c = _api_client(review_db)
+def test_api_review_list_and_filters(api_client):
+    c = api_client
     body = c.get("/api/review").json()
     assert body["total"] == 6
     assert all(i["status"] == "open" for i in body["items"])
@@ -158,8 +168,8 @@ def test_api_review_list_and_filters(review_db, monkeypatch):
     assert stats["open"] == 6
 
 
-def test_api_review_resolve(review_db, monkeypatch):
-    c = _api_client(review_db)
+def test_api_review_resolve(api_client):
+    c = api_client
     item = c.get("/api/review", params={"category": "matching_failure"}).json()["items"][0]
     r = c.post(f"/api/review/{item['id']}/resolve",
                json={"status": "resolved", "note": "confirmed the 2006 variant"})
@@ -174,8 +184,8 @@ def test_api_review_resolve(review_db, monkeypatch):
                   json={"status": "wontfix", "note": "x"}).status_code == 404
 
 
-def test_api_review_export_json_and_csv(review_db, monkeypatch):
-    c = _api_client(review_db)
+def test_api_review_export_json_and_csv(api_client):
+    c = api_client
     j = c.get("/api/review/export", params={"format": "json"}).json()
     assert j["count"] == 6
     assert j["items"][0]["detail"]  # decoded detail included
@@ -194,10 +204,10 @@ def test_api_review_export_json_and_csv(review_db, monkeypatch):
     assert matching["items"][0]["category"] == "matching_failure"
 
 
-def test_api_review_pagination_and_category_filter_in_sql(review_db, monkeypatch):
+def test_api_review_pagination_and_category_filter_in_sql(api_client):
     """P2-03: list pagination and category filtering happen in SQL — limit/offset
     work, total stays accurate, and a category filter composes with pagination."""
-    c = _api_client(review_db)
+    c = api_client
     body = c.get("/api/review", params={"limit": 2, "offset": 2}).json()
     assert len(body["items"]) == 2
     assert body["total"] == 6
@@ -214,27 +224,27 @@ def test_api_review_pagination_and_category_filter_in_sql(review_db, monkeypatch
     assert stats["by_category"]["external_target"] == 2
 
 
-def test_api_review_export_overflow_refused(review_db, monkeypatch):
+def test_api_review_export_overflow_refused(api_client, monkeypatch):
     """P2-03: an export that would exceed the cap must be refused (413), never
     silently truncated."""
     from apps.api import queries as q
 
     monkeypatch.setattr(q, "count_review_items", lambda *a, **k: 20_000)
-    c = _api_client(review_db)
+    c = api_client
     r = c.get("/api/review/export", params={"format": "json"})
     assert r.status_code == 413
     r2 = c.get("/api/review/export", params={"format": "csv"})
     assert r2.status_code == 413
 
 
-def test_review_writes_serialized_with_sync_lock(review_db, monkeypatch):
+def test_review_writes_serialized_with_sync_lock(review_db, api_client, monkeypatch):
     """P1-01: API and CLI review writes must not proceed while a sync holds the
     DB lock — they return 409 / non-zero instead of racing the publish."""
     import scripts.review_queue as rq
     from pipeline.core.lock import SyncLock, db_lock_path
 
     monkeypatch.setenv("DIGIDEX_DB", str(review_db))
-    c = _api_client(review_db)
+    c = api_client
     item = c.get("/api/review").json()["items"][0]
 
     with SyncLock(db_lock_path(review_db)):
@@ -350,3 +360,164 @@ def test_migration_adds_note_and_run_id(tmp_path):
     row = conn.execute("SELECT reason FROM manual_review_queue").fetchone()
     assert row["reason"] == "unresolved target"  # data preserved
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Helium P1: review write endpoint is default-deny (explicit local env or opt-in)
+# ---------------------------------------------------------------------------
+def _post_resolve(client, item_id: int, note: str = "checked"):
+    return client.post(f"/api/review/{item_id}/resolve",
+                       json={"status": "wontfix", "note": note})
+
+
+@pytest.mark.parametrize("env_value", [None, "", "prod", "production ", " production ", "staging", "ProductionX"])
+def test_review_writes_default_deny(review_db, monkeypatch, env_value):
+    monkeypatch.setenv("DIGIDEX_DB", str(review_db))
+    monkeypatch.delenv("DIGIDEX_ALLOW_REVIEW_WRITES", raising=False)
+    if env_value is None:
+        monkeypatch.delenv("DIGIDEX_ENV", raising=False)
+    else:
+        monkeypatch.setenv("DIGIDEX_ENV", env_value)
+    from fastapi.testclient import TestClient
+
+    from apps.api.main import app
+
+    with TestClient(app) as c:
+        item_id = c.get("/api/review").json()["items"][0]["id"]
+        r = _post_resolve(c, item_id)
+        assert r.status_code == 403, env_value
+    conn = connect(review_db)
+    status = conn.execute("SELECT status FROM manual_review_queue WHERE id=?", [item_id]).fetchone()[0]
+    conn.close()
+    assert status == "open"
+
+
+@pytest.mark.parametrize("env_value", ["development", "dev", "local", "test", " DEVELOPMENT "])
+def test_review_writes_allowed_for_explicit_local_env(review_db, monkeypatch, env_value):
+    monkeypatch.setenv("DIGIDEX_DB", str(review_db))
+    monkeypatch.setenv("DIGIDEX_ENV", env_value)
+    monkeypatch.delenv("DIGIDEX_ALLOW_REVIEW_WRITES", raising=False)
+    from fastapi.testclient import TestClient
+
+    from apps.api.main import app
+
+    with TestClient(app) as c:
+        item_id = c.get("/api/review").json()["items"][0]["id"]
+        assert _post_resolve(c, item_id).status_code == 200
+
+
+@pytest.mark.parametrize("env_value", [None, "production", "production ", "unknown"])
+def test_review_writes_explicit_opt_in_and_production_rules(review_db, monkeypatch, env_value):
+    monkeypatch.setenv("DIGIDEX_DB", str(review_db))
+    if env_value is None:
+        monkeypatch.delenv("DIGIDEX_ENV", raising=False)
+    else:
+        monkeypatch.setenv("DIGIDEX_ENV", env_value)
+    monkeypatch.delenv("DIGIDEX_ALLOW_REVIEW_WRITES", raising=False)
+    from fastapi.testclient import TestClient
+
+    from apps.api.main import app
+
+    with TestClient(app) as c:
+        item_id = c.get("/api/review").json()["items"][0]["id"]
+        assert _post_resolve(c, item_id).status_code == 403
+        # explicit opt-in (trimmed) opens the endpoint deliberately
+        monkeypatch.setenv("DIGIDEX_ALLOW_REVIEW_WRITES", " True ")
+        assert _post_resolve(c, item_id).status_code == 200
+
+
+def test_cors_origins_trims_env(monkeypatch):
+    from apps.api.main import _cors_origins
+
+    monkeypatch.setenv("DIGIDEX_CORS_ORIGINS", "https://a.example")
+    monkeypatch.setenv("DIGIDEX_ENV", " development ")
+    assert _cors_origins() == ["https://a.example"]
+    monkeypatch.setenv("DIGIDEX_CORS_ORIGINS", "https://a.example,*")
+    assert "*" in _cors_origins()
+    monkeypatch.setenv("DIGIDEX_ENV", "production ")
+    assert "*" not in _cors_origins()
+
+
+def test_export_csv_neutralises_formula_and_declares_utf8(review_db, api_client, monkeypatch):
+    c = api_client
+    item = c.get("/api/review", params={"category": "matching_failure"}).json()["items"][0]
+    assert _post_resolve(c, item["id"], note="=HYPERLINK(\"http://evil\",\"x\")").status_code == 200
+    r = c.get("/api/review/export", params={"format": "csv", "status": "wontfix"})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "text/csv; charset=utf-8"
+    rows = list(csv.reader(r.text.splitlines()))
+    notes = [row[-1] for row in rows[1:]]
+    assert notes == ["'=HYPERLINK(\"http://evil\",\"x\")"]
+
+
+def test_resolve_refreshes_manifest_and_report_hashes(review_db, api_client, monkeypatch):
+    import hashlib
+    import json
+
+    from pipeline.core.manifest import (
+        build_manifest,
+        consistency_report,
+        manifest_path_for,
+        write_manifest,
+    )
+    from pipeline.core.schema import SCHEMA_VERSION
+
+    report_path = review_db.parent / "reports" / "data-quality.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    db_sha = hashlib.sha256(review_db.read_bytes()).hexdigest()
+    report_path.write_text(json.dumps({"db_sha256": db_sha}), "utf-8")
+    report_sha = hashlib.sha256(report_path.read_bytes()).hexdigest()
+    write_manifest(
+        build_manifest(
+            run_id="r1", snapshot_date="2026-12-24", sources=["dapi"],
+            db_sha256=db_sha, report_sha256=report_sha, schema_version=SCHEMA_VERSION,
+            image_stage="skipped", is_incremental_baseline=True, state_committed=True,
+        ),
+        manifest_path_for(review_db),
+    )
+    c = api_client
+    item_id = c.get("/api/review").json()["items"][0]["id"]
+    assert _post_resolve(c, item_id).status_code == 200
+    cons = consistency_report(review_db)
+    assert cons["database_sha256_matches_db"] is True
+    assert cons["report_sha256_matches_report"] is True
+    assert cons["report_db_sha256_matches_db"] is True
+
+
+def test_review_category_sql_matches_python_for_edge_reasons(review_db):
+    """The SQL CASE (list/count) and Python category (stats) must agree for
+    every supported reason pattern, including 'not in the current' and
+    'not matched'."""
+    conn = connect(review_db)
+    conn.execute(
+        """INSERT INTO manual_review_queue(entity_type, entity_id, reason, detail)
+           VALUES('digimon', NULL, 'slug target not in the current dataset', '{}')"""
+    )
+    conn.execute(
+        """INSERT INTO manual_review_queue(entity_type, entity_id, reason, detail)
+           VALUES('digimon', NULL, 'ref not matched to any entity', '{}')"""
+    )
+    conn.commit()
+    stats = queries.review_stats(conn)
+    for cat in ("external_target", "matching_failure", "conflict", "wikitext", "other"):
+        assert stats["by_category"].get(cat, 0) == queries.count_review_items(conn, category=cat), cat
+    assert queries.count_review_items(conn, category="external_target") == 3
+    assert queries.count_review_items(conn, category="matching_failure") == 2
+    conn.close()
+
+
+def test_review_show_finds_item_beyond_default_list_limit(review_db, monkeypatch, capsys):
+    import scripts.review_queue as rq
+
+    conn = connect(review_db)
+    conn.executemany(
+        "INSERT INTO manual_review_queue(entity_type, entity_id, reason, detail) VALUES('digimon', NULL, ?, '{}')",
+        [[f"bulk review item {i}"] for i in range(230)],
+    )
+    conn.commit()
+    last_id = conn.execute("SELECT MAX(id) FROM manual_review_queue").fetchone()[0]
+    conn.close()
+    monkeypatch.setenv("DIGIDEX_DB", str(review_db))
+    assert rq.main(["show", str(last_id)]) == 0
+    out = capsys.readouterr().out
+    assert f'"id": {last_id}' in out

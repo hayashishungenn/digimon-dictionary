@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Real-database browser acceptance (P1-3). Unlike the hermetic fixture E2E,
 // these run against data/digidex.sqlite and verify the real 1700+ record
@@ -10,7 +11,8 @@ import path from 'node:path';
 // placeholder, and narrow-screen layouts. They skip cleanly when the real DB
 // is not present (e.g. a fresh clone or CI without a synced DB).
 
-const REAL_DB = path.resolve(process.cwd(), '../../data/digidex.sqlite');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REAL_DB = path.resolve(__dirname, '../../../../data/digidex.sqlite');
 const hasRealDb = fs.existsSync(REAL_DB);
 
 test.describe.configure({ mode: 'serial' });

@@ -27,7 +27,13 @@ export default defineConfig({
 			command:
 				'uv run python apps/web/tests/fixtures/build_e2e_fixture.py && uv run python -m uvicorn apps.api.main:app --port 8000',
 			cwd: '../..',
-			env: { ...process.env, DIGIDEX_DB: FIXTURE_DB },
+			env: {
+				...process.env,
+				DIGIDEX_DB: FIXTURE_DB,
+				// local hermetic fixture: explicitly enable the review-resolve
+				// write endpoint (default-deny elsewhere; see deployment doc)
+				DIGIDEX_ENV: 'development',
+			},
 			url: 'http://localhost:8000/api/health',
 			reuseExistingServer: false,
 			timeout: 60_000,

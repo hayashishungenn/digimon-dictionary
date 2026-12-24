@@ -143,8 +143,11 @@ class Matcher:
             # and a fingerprint-stable review item records the candidates so a
             # human can resolve it in manual_review_queue. Priority order is
             # unchanged; cross-language ambiguity is collected, not short-circuited.
+            # Sort the candidate slugs so the stored payload + fingerprint do
+            # not depend on index insertion order across runs/sources.
             import hashlib
             import json as _json
+            candidates = sorted(candidates)
             payload = {
                 "reason": "ambiguous_name",
                 "source": record.source,

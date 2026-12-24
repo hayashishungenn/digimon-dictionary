@@ -23,12 +23,34 @@ def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+# SQLite stores booleans as 0/1; the JSON API contract (apps/web types.ts)
+# declares real booleans, so serialization normalizes these columns.
+_BOOL_COLUMNS = ("x_antibody", "is_official_reference", "is_extended")
+_MAX_SQLITE_INT = 2**63 - 1
+_ID_TOKEN_RE = re.compile(r"[0-9]{1,19}")
+
+
+def _with_bools(row: dict[str, Any]) -> dict[str, Any]:
+    for col in _BOOL_COLUMNS:
+        if col in row and row[col] is not None:
+            row[col] = bool(row[col])
+    return row
+
+
+def _parse_id(text: str) -> int | None:
+    """SQLite-safe integer id or None (length/range-bounded, ASCII digits only)."""
+    if not _ID_TOKEN_RE.fullmatch(text):
+        return None
+    value = int(text)
+    return value if value <= _MAX_SQLITE_INT else None
+
+
 # --------------------------------------------------------------------------
 # list + filter
 # --------------------------------------------------------------------------
 LIST_COLUMNS = """
     d.id, d.canonical_slug, d.name_zh_cn, d.name_en, d.name_ja,
-    d.name_zh_cn_status, d.level, d.attribute, d.x_antibody,
+    d.name_zh_cn_status, d.level, d.level_2, d.attribute, d.x_antibody,
     d.is_official_reference, d.is_extended, d.main_image, d.thumbnail,
     d.first_appearance_date, d.updated_at
 """
@@ -125,7 +147,7 @@ def list_digimon(
         LIMIT ? OFFSET ?
     """
     rows = conn.execute(sql, [*params, limit, offset]).fetchall()
-    return [dict(r) for r in rows]
+    return [_with_bools(dict(r)) for r in rows]
 
 
 def count_digimon(
@@ -188,7 +210,7 @@ def list_by_ids(conn: sqlite3.Connection, ids: list[int]) -> list[dict[str, Any]
         f"({','.join('?' * len(ids))})"
     )
     rows = conn.execute(sql, list(ids)).fetchall()
-    by_id = {r["id"]: dict(r) for r in rows}
+    by_id = {r["id"]: _with_bools(dict(r)) for r in rows}
     return [by_id[i] for i in ids if i in by_id]
 
 
@@ -196,18 +218,25 @@ def list_by_ids(conn: sqlite3.Connection, ids: list[int]) -> list[dict[str, Any]
 # detail
 # --------------------------------------------------------------------------
 def get_digimon(conn: sqlite3.Connection, ident: str | int) -> dict[str, Any] | None:
-    # ASCII-only decimal ids: str.isdigit() accepts ²/³/٤ etc. which int() then
-    # rejects with a 500 — treat any non-ASCII-decimal ident as a slug lookup
-    # (same rule as /api/digimon/by-id, P2-04).
-    if isinstance(ident, int) or re.fullmatch(r"[0-9]+", ident):
+    # Decimal ids are ASCII-only and bounded to SQLite's 64-bit range; anything
+    # longer (or non-decimal) is treated as a slug lookup so oversized ids
+    # return 404 instead of ValueError/OverflowError 500s.
+    if isinstance(ident, int):
         row = conn.execute(
-            f"SELECT {LIST_COLUMNS} FROM digimon d WHERE d.id = ?", [int(ident)]
+            f"SELECT {LIST_COLUMNS} FROM digimon d WHERE d.id = ?", [ident]
         ).fetchone()
     else:
-        row = conn.execute(
-            f"SELECT {LIST_COLUMNS} FROM digimon d WHERE d.canonical_slug = ?", [ident]
-        ).fetchone()
-    return _row(row)
+        parsed = _parse_id(ident)
+        if parsed is not None:
+            row = conn.execute(
+                f"SELECT {LIST_COLUMNS} FROM digimon d WHERE d.id = ?", [parsed]
+            ).fetchone()
+        else:
+            row = conn.execute(
+                f"SELECT {LIST_COLUMNS} FROM digimon d WHERE d.canonical_slug = ?", [ident]
+            ).fetchone()
+    row = _row(row)
+    return _with_bools(row) if row else None
 
 
 def get_digimon_full(conn: sqlite3.Connection, digimon_id: int, *, include_evolution: bool = True) -> dict[str, Any]:
@@ -216,9 +245,9 @@ def get_digimon_full(conn: sqlite3.Connection, digimon_id: int, *, include_evolu
     ).fetchone()
     if row is None:
         raise ValueError(f"digimon id {digimon_id} not found")
-    base = dict(row)
+    base = _with_bools(dict(row))
     base["types"] = [
-        dict(r)
+        {**dict(r), "is_primary": bool(r["is_primary"])}
         for r in conn.execute(
             """SELECT t.name, t.name_zh, t.name_ja, dt.is_primary, dt.source
                FROM digimon_type dt JOIN type t ON t.id = dt.type_id
@@ -248,7 +277,7 @@ def get_digimon_full(conn: sqlite3.Connection, digimon_id: int, *, include_evolu
     base["aliases"] = get_aliases(conn, digimon_id)
     base["game_stats"] = get_game_stats(conn, digimon_id)
     base["images"] = [
-        dict(r)
+        {**dict(r), "transparent": None if r["transparent"] is None else bool(r["transparent"])}
         for r in conn.execute(
             """SELECT image_type, remote_url, local_path, download_status, width, height,
                       transparent, sha256, content_type, fetched_at, failure_reason
@@ -306,7 +335,7 @@ def get_digimon_full(conn: sqlite3.Connection, digimon_id: int, *, include_evolu
 
 def get_aliases(conn: sqlite3.Connection, digimon_id: int) -> list[dict[str, Any]]:
     return [
-        dict(r)
+        {**dict(r), "verified": bool(r["verified"])}
         for r in conn.execute(
             """SELECT alias, language, region, alias_type, source, verified
                FROM digimon_alias WHERE digimon_id = ? ORDER BY verified DESC, id""",
@@ -317,7 +346,7 @@ def get_aliases(conn: sqlite3.Connection, digimon_id: int) -> list[dict[str, Any
 
 def get_skills(conn: sqlite3.Connection, digimon_id: int) -> list[dict[str, Any]]:
     return [
-        dict(r)
+        {**dict(r), "is_signature": bool(r["is_signature"])}
         for r in conn.execute(
             """SELECT s.id, s.name_zh_cn, s.name_en, s.name_ja,
                       s.description_zh_cn, s.description_en, s.description_ja,
@@ -375,52 +404,67 @@ def get_evolution(conn: sqlite3.Connection, digimon_id: int, depth: int = 1) -> 
     dropped_edges = 0
     traversed = 0
 
+    edge_page_size = 2000
     while frontier and traversed < depth and not truncated:
         ids = sorted(frontier)
         placeholders = ",".join("?" * len(ids))
-        # P3: bound the fetch itself — one layer of undiscovered neighbours
-        # can add at most the remaining edge budget's worth of NEW edges, so
-        # stop pulling rows once the budget is provably exhausted instead of
-        # materializing an unbounded frontier fan-out.
-        remaining_edges = EVOLUTION_EDGE_BUDGET - len(edges)
-        rows = conn.execute(
-            f"""SELECT e.id, e.from_digimon_id, e.to_digimon_id, e.evolution_type,
-                       e.condition, e.is_primary_line, e.source
-                FROM evolution_edge e
-                WHERE e.from_digimon_id IN ({placeholders}) OR e.to_digimon_id IN ({placeholders})
-                ORDER BY e.id
-                LIMIT ?""",  # stable order -> reproducible graph
-            [*ids, *ids, max(remaining_edges, 0)],
-        ).fetchall()
         next_frontier: set[int] = set()
-        for e in rows:
-            key = (e["from_digimon_id"], e["to_digimon_id"], e["evolution_type"])
-            if key in seen_edges:
-                continue
-            seen_edges.add(key)
-            new_nodes = [nid for nid in (e["from_digimon_id"], e["to_digimon_id"]) if nid not in visited]
-            if len(edges) >= EVOLUTION_EDGE_BUDGET or (
-                new_nodes and len(node_ids) >= EVOLUTION_NODE_BUDGET
-            ):
-                truncated = True
-                truncated_at_level = traversed + 1
-                dropped_edges += 1
-                continue
-            edges.append(
-                {
-                    "id": e["id"],
-                    "from": e["from_digimon_id"],
-                    "to": e["to_digimon_id"],
-                    "evolution_type": e["evolution_type"],
-                    "condition": e["condition"],
-                    "is_primary_line": bool(e["is_primary_line"]),
-                    "source": e["source"],
-                }
-            )
-            for nid in new_nodes:
-                visited.add(nid)
-                node_ids.add(nid)
-                next_frontier.add(nid)
+        # Paged per-layer fetch (stable id order). The old single
+        # ``LIMIT remaining_edges`` silently cut off rows when a layer held
+        # more unseen edges than the remaining budget (truncated stayed False
+        # and dropped_edges 0), and already-seen back-edges could fill the
+        # window before new edges were reached. Paging past the budget by one
+        # page guarantees overflow is observed; once truncated, the rest of
+        # that page is only counted, never expanded.
+        last_id = 0
+        while True:
+            rows = conn.execute(
+                f"""SELECT e.id, e.from_digimon_id, e.to_digimon_id, e.evolution_type,
+                           e.condition, e.is_primary_line, e.source
+                    FROM evolution_edge e
+                    WHERE (e.from_digimon_id IN ({placeholders})
+                           OR e.to_digimon_id IN ({placeholders}))
+                      AND e.id > ?
+                    ORDER BY e.id
+                    LIMIT ?""",  # stable order -> reproducible graph
+                [*ids, *ids, last_id, edge_page_size],
+            ).fetchall()
+            if not rows:
+                break
+            last_id = rows[-1]["id"]
+            for e in rows:
+                key = (e["from_digimon_id"], e["to_digimon_id"], e["evolution_type"])
+                if key in seen_edges:
+                    continue
+                seen_edges.add(key)
+                new_nodes = [
+                    nid for nid in (e["from_digimon_id"], e["to_digimon_id"])
+                    if nid not in visited
+                ]
+                if len(edges) >= EVOLUTION_EDGE_BUDGET or (
+                    new_nodes and len(node_ids) >= EVOLUTION_NODE_BUDGET
+                ):
+                    truncated = True
+                    truncated_at_level = traversed + 1
+                    dropped_edges += 1
+                    continue
+                edges.append(
+                    {
+                        "id": e["id"],
+                        "from": e["from_digimon_id"],
+                        "to": e["to_digimon_id"],
+                        "evolution_type": e["evolution_type"],
+                        "condition": e["condition"],
+                        "is_primary_line": bool(e["is_primary_line"]),
+                        "source": e["source"],
+                    }
+                )
+                for nid in new_nodes:
+                    visited.add(nid)
+                    node_ids.add(nid)
+                    next_frontier.add(nid)
+            if truncated:
+                break
         traversed += 1
         frontier = next_frontier
 
@@ -701,8 +745,8 @@ def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
         return list(ranked_ids)
     if not ranked_ids:
         return []
-    where: list[str] = [f"d.id IN ({','.join('?' * len(ranked_ids))})"]
-    params: list[Any] = list(ranked_ids)
+    where: list[str] = []
+    params: list[Any] = []
     if level:
         where.append("d.level = ?")
         params.append(level)
@@ -728,8 +772,18 @@ def _apply_search_filters(conn, ranked_ids, *, level=None, attribute=None,
         where.append("d.is_official_reference = 1")
     elif official == "extended":
         where.append("d.is_extended = 1 AND d.is_official_reference = 0")
-    keep = {r[0] for r in conn.execute(
-        f"SELECT d.id FROM digimon d WHERE {' AND '.join(where)}", params).fetchall()}
+    # Batch the id list so a large ranked set can never exceed SQLite's bound
+    # variable limit (999 on older builds, 32766 in the current runtime).
+    keep: set[int] = set()
+    for start in range(0, len(ranked_ids), 500):
+        chunk = ranked_ids[start:start + 500]
+        id_ph = ",".join("?" * len(chunk))
+        clause = " AND ".join([f"d.id IN ({id_ph})", *where])
+        keep.update(
+            r[0] for r in conn.execute(
+                f"SELECT d.id FROM digimon d WHERE {clause}", [*chunk, *params]
+            ).fetchall()
+        )
     return [i for i in ranked_ids if i in keep]
 
 
@@ -864,7 +918,7 @@ def group_members(conn: sqlite3.Connection, group_name: str) -> list[dict[str, A
             WHERE g.name = ? ORDER BY d.name_en""",
         [group_name],
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [_with_bools(dict(r)) for r in rows]
 
 
 # --------------------------------------------------------------------------
@@ -900,8 +954,10 @@ def _review_category_sql() -> str:
     (P2-03) instead of loading every row and slicing in Python."""
     return """CASE
         WHEN reason LIKE '%wikitext%' THEN 'wikitext'
-        WHEN reason LIKE '%unresolved%' OR reason LIKE '%target%' THEN 'external_target'
-        WHEN reason LIKE '%ambiguous%' OR reason LIKE '%needs review%' THEN 'matching_failure'
+        WHEN reason LIKE '%unresolved%' OR reason LIKE '%target%'
+             OR reason LIKE '%not in the current%' THEN 'external_target'
+        WHEN reason LIKE '%ambiguous%' OR reason LIKE '%needs review%'
+             OR reason LIKE '%not matched%' THEN 'matching_failure'
         WHEN reason LIKE '%conflict%' THEN 'conflict'
         ELSE 'other' END"""
 
@@ -944,6 +1000,21 @@ def list_review_items(
         {**dict(r), "detail": json.loads(r["detail"]) if r["detail"] else {}}
         for r in rows
     ]
+
+
+def get_review_item(conn: sqlite3.Connection, review_id: int) -> dict[str, Any] | None:
+    """Fetch one review item by primary key (any status) — not limited by the
+    list page size, so `review_queue show <id>` works for every row."""
+    row = conn.execute(
+        f"""SELECT id, entity_type, entity_id, reason, detail, status,
+                   created_at, resolved_at, run_id, note,
+                   {_review_category_sql()} AS category
+            FROM manual_review_queue WHERE id = ?""",
+        [review_id],
+    ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "detail": json.loads(row["detail"]) if row["detail"] else {}}
 
 
 def count_review_items(

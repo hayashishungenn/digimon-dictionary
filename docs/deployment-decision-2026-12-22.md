@@ -54,3 +54,20 @@ uv run python scripts/self_check.py --gate publish # 门禁全绿才升正式库
 
 本阶段不做：公网部署、反代/TLS 配置、CDN、容器化（无 Dockerfile/compose 为已核状态，
 不虚构其存在）、账号与鉴权系统。上述任一项立项后另出任务书，不在本单内顺手实现。
+
+## 6. 本地/生产安全配置补充（2026-12-24，Helium P0 整改）
+
+`apps/api/main.py` 的写接口门禁改为 **默认拒绝**（fail-closed），不再以“非 `production` 即开启”判断：
+
+| 场景 | `DIGIDEX_ENV` | `DIGIDEX_ALLOW_REVIEW_WRITES` | 复核写端点 `POST /api/review/{id}/resolve` | CORS 通配 `*` |
+|---|---|---|---|---|
+| 本地开发（推荐） | `development`（或 `dev` / `local` / `test`，首尾空格与大小写容忍） | 未设 | **开启（200）** | 允许（仅 `development`） |
+| 本地/测试显式 opt-in | 未设 / 任意 | `1` / `true` / `yes` / `on` | 开启 | 否（默认 localhost 白名单） |
+| 生产（推荐） | `production` 或未设/拼错/未知（如 `prod`、`production `、`staging`） | 未设 | **关闭（403）** | 否 |
+| 受信任实例显式开启 | 任意（含 `production`） | `1` / `true` / `yes` / `on` | 开启 | 否 |
+
+- `DIGIDEX_ENV` 统一 `.strip().lower()`；未设置、带空格、拼错、未知值一律按“非本地”处理并拒绝写接口。
+- **CORS 不是写接口的保护**：非浏览器客户端不受 CORS 约束，写端点始终由服务端 `_review_writes_enabled()` 门禁控制；当前不提供账号鉴权，公开实例不得开启写端点。
+- 本地启动脚本 `scripts/dev.ps1` 为 API 进程设置 `DIGIDEX_ENV=development`（仅本地开发）；不得把该变量带到公开部署。
+- 夹具 E2E（`apps/web/playwright.config.ts`）同样显式设置 `DIGIDEX_ENV=development`；真实库 E2E 与生产配置保持未开启写端点。
+- 写操作（API resolve、CLI resolve、逆向入库、图片下载、音译 `--apply`）均在 `sync_lock(db_lock_path(db))` 内执行；写后刷新 published manifest/report 的 `db_sha256`/`report_sha256` 以使 `diagnose`/`self_check --gate publish` 持续一致。

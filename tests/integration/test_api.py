@@ -546,12 +546,13 @@ def test_sqlite_error_is_stable_500(client, monkeypatch, tmp_path):
     assert "Traceback" not in str(body)
 
 
-def test_search_returns_same_entity_across_languages_paginated(client):
-    """Two search pages do not overlap and are contiguous (T5.4)."""
-    r = client.get("/api/digimon", params={"limit": 2, "offset": 0})
-    r2 = client.get("/api/digimon", params={"limit": 2, "offset": 2})
-    ids1 = _ids(r.json()["items"])
-    ids2 = _ids(r2.json()["items"])
+def test_search_pagination_pages_do_not_overlap(client):
+    """Two SEARCH pages are disjoint slices of one ranking (T5.4/P4)."""
+    r = client.get("/api/search", params={"q": "a", "limit": 2, "offset": 0}).json()
+    r2 = client.get("/api/search", params={"q": "a", "limit": 2, "offset": 2}).json()
+    assert r["total"] == r2["total"] >= 4
+    ids1 = _ids(r["items"])
+    ids2 = _ids(r2["items"])
     assert ids1 and ids2
     assert set(ids1).isdisjoint(ids2)
 
@@ -816,3 +817,248 @@ def test_trigram_absent_falls_back_to_like(tmp_path):
     slugs = [i["canonical_slug"] for i in queries.search_digimon(conn, "Agum", limit=10)]
     assert "agumon" in slugs
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Helium P0/P1 remediation: oversized ids, image safety, boolean contract,
+# special-character DB paths, evolution budget truncation.
+# ---------------------------------------------------------------------------
+def test_oversized_ids_never_500(client):
+    huge_5000 = "9" * 5000
+    big_25 = "9" * 25
+    # detail by huge numeric ident -> slug lookup -> 404 (no ValueError 500)
+    assert client.get(f"/api/digimon/{huge_5000}").status_code in (404, 414, 422)
+    assert client.get(f"/api/digimon/{big_25}").status_code == 404
+    # by-id drops invalid/oversized tokens and keeps valid ones
+    r = client.get("/api/digimon/by-id", params={"ids": f"1,{huge_5000},{big_25},²"})
+    assert r.status_code == 200
+    assert [i["id"] for i in r.json()["items"]] == [1]
+    # offset beyond SQLite's 64-bit bind range is rejected by validation
+    assert client.get("/api/digimon", params={"offset": big_25}).status_code == 422
+    # by-id caps at 500 valid ids even with a huge token list
+    many = ",".join(str(i) for i in range(1, 601))
+    r = client.get("/api/digimon/by-id", params={"ids": many})
+    assert r.status_code == 200
+    assert len(r.json()["items"]) <= 500
+
+
+def test_bool_fields_are_json_booleans(client):
+    items = client.get("/api/digimon", params={"limit": 5}).json()["items"]
+    assert items
+    for it in items:
+        for key in ("x_antibody", "is_official_reference", "is_extended"):
+            assert isinstance(it[key], bool), (key, it[key])
+    d = client.get("/api/digimon/agumon").json()
+    assert isinstance(d["x_antibody"], bool)
+    assert isinstance(d["is_official_reference"], bool)
+    for t in d["types"]:
+        assert isinstance(t["is_primary"], bool)
+    for a in d["aliases"]:
+        assert isinstance(a["verified"], bool)
+    for sk in d["skills"]:
+        assert isinstance(sk["is_signature"], bool)
+    for img in d["images"]:
+        assert img["transparent"] is None or isinstance(img["transparent"], bool)
+    # list item now carries level_2 (typed in the frontend)
+    assert "level_2" in items[0]
+
+
+def _temp_image_client(tmp_path, monkeypatch, *, remote_url=None, local_rel=None,
+                       content_type=None, license_note=None, payload=b"\x89PNG\r\n\x1a\n" + b"0" * 16):
+    import pytest as _pytest
+    from fastapi.testclient import TestClient
+
+    from apps.api.main import app
+    from tests.conftest import build_fixture_db
+
+    db = tmp_path / "db #1" / "digidex.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = build_fixture_db(db)
+    did = conn.execute("SELECT id FROM digimon WHERE canonical_slug='agumon'").fetchone()[0]
+    if local_rel is not None:
+        croot = db.parent / "images"
+        p = croot / local_rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+    conn.execute("DELETE FROM digimon_image WHERE digimon_id=?", [did])
+    conn.execute(
+        """INSERT INTO digimon_image(digimon_id, image_type, remote_url, local_path,
+           download_status, content_type, license_note) VALUES(?,?,?,?,?,?,?)""",
+        [did, "main_image", remote_url, local_rel,
+         "downloaded" if local_rel else "pending", content_type, license_note],
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("DIGIDEX_DB", str(db))
+    return TestClient(app), _pytest
+
+
+def test_image_endpoint_blocks_non_http_remote_urls(tmp_path, monkeypatch):
+    c, _ = _temp_image_client(tmp_path, monkeypatch, remote_url="javascript:alert(1)")
+    with c:
+        r = c.get("/api/images/agumon/main_image", follow_redirects=False)
+        assert r.status_code == 404
+    c2, _ = _temp_image_client(tmp_path / "2", monkeypatch, remote_url="file:///etc/passwd")
+    with c2:
+        assert c2.get("/api/images/agumon/main_image", follow_redirects=False).status_code == 404
+
+
+def test_image_endpoint_mime_whitelist_and_nosniff(tmp_path, monkeypatch):
+    c, _ = _temp_image_client(
+        tmp_path, monkeypatch, remote_url="https://digi-api.com/x.png",
+        local_rel="agumon.png", content_type="image/png",
+    )
+    with c:
+        r = c.get("/api/images/agumon/main_image")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("image/png")
+        assert r.headers["x-content-type-options"] == "nosniff"
+    c2, _ = _temp_image_client(
+        tmp_path / "danger", monkeypatch, remote_url="https://digi-api.com/x.png",
+        local_rel="agumon.png", content_type="text/html",
+    )
+    with c2:
+        r = c2.get("/api/images/agumon/main_image")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("application/octet-stream")
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert "attachment" in r.headers.get("content-disposition", "")
+    c3, _ = _temp_image_client(
+        tmp_path / "svg", monkeypatch, remote_url="https://digi-api.com/x.png",
+        local_rel="agumon.svg", content_type="image/svg+xml",
+    )
+    with c3:
+        r = c3.get("/api/images/agumon/main_image")
+        assert r.headers["content-type"].startswith("application/octet-stream")
+        assert "attachment" in r.headers.get("content-disposition", "")
+
+
+def test_has_cjk_representative_characters():
+    from apps.api.queries import _has_cjk
+
+    assert _has_cjk("Agumon") is False
+    assert _has_cjk("123-abc") is False
+    assert _has_cjk(" ") is False
+    assert _has_cjk("アグモン") is True
+    assert _has_cjk("あぐもん") is True
+    assert _has_cjk("亚古兽") is True
+    assert _has_cjk("A亚B") is True
+
+
+def test_special_character_db_path_works_end_to_end(tmp_path, monkeypatch):
+    """DB paths containing '#', '%' and spaces must open read-only cleanly."""
+    from fastapi.testclient import TestClient
+
+    from apps.api.main import app
+    from pipeline.core.manifest import consistency_report
+    from pipeline.core.schema import connect_readonly, readonly_uri
+    from scripts import diagnose
+    from tests.conftest import build_fixture_db
+
+    db = tmp_path / "dir #1 %20 spaced" / "digidex.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = build_fixture_db(db)
+    conn.close()
+    assert readonly_uri(db).startswith("file:///")
+    ro = connect_readonly(db)
+    assert ro.execute("SELECT COUNT(*) FROM digimon").fetchone()[0] == 6
+    ro.close()
+    info = diagnose._db_info(db)
+    assert info.get("exists") is True and "error" not in info
+    cons = consistency_report(db)
+    assert cons["db_exists"] is True
+    monkeypatch.setenv("DIGIDEX_DB", str(db))
+    with TestClient(app) as c:
+        r = c.get("/api/meta")
+        assert r.status_code == 200 and r.json()["counts"]["total"] == 6
+
+
+def _mk_evolution_db(tmp_path):
+    from pipeline.core.schema import connect, create_schema
+
+    db = tmp_path / "evo.sqlite"
+    conn = connect(db)
+    create_schema(conn)
+    return conn
+
+
+def test_evolution_edge_budget_sets_truncated_when_overflowing(tmp_path):
+    """A layer with more unseen edges than the remaining budget must report
+    truncated=True (the old LIMIT remaining_edges hid the overflow)."""
+    from apps.api import queries
+
+    conn = _mk_evolution_db(tmp_path)
+    # center 1 + 51 nodes => node budget (500) is never reached
+    n_nodes = 52
+    conn.executemany(
+        "INSERT INTO digimon(id, canonical_slug) VALUES(?,?)",
+        [[i, f"d{i}"] for i in range(1, n_nodes + 1)],
+    )
+    edges = [(1, j, "normal", "synthetic") for j in range(2, n_nodes + 1)]
+    # add more same-layer edges than the remaining budget after layer 1
+    remaining_needed = (queries.EVOLUTION_EDGE_BUDGET - (n_nodes - 1)) + 6
+    pairs = [(a, b) for a in range(2, n_nodes + 1) for b in range(2, n_nodes + 1) if a != b]
+    for a, b in pairs[:remaining_needed]:
+        edges.append((a, b, "normal", "synthetic"))
+    conn.executemany(
+        "INSERT INTO evolution_edge(from_digimon_id,to_digimon_id,evolution_type,source) VALUES(?,?,?,?)",
+        edges,
+    )
+    conn.commit()
+    g = queries.get_evolution(conn, 1, depth=2)
+    assert g["edge_count"] <= queries.EVOLUTION_EDGE_BUDGET
+    assert g["truncated"] is True
+    assert g["dropped_edges"] >= 6
+    conn.close()
+
+
+def test_evolution_seen_back_edges_do_not_hide_new_edges(tmp_path):
+    """Seen back-edges returned again in a later layer must not fill the fetch
+    window and silently mask unseen edges (old LIMIT remaining_edges bug)."""
+    from apps.api import queries
+
+    conn = _mk_evolution_db(tmp_path)
+    n_layer1 = 10  # nodes 2..11
+    conn.executemany(
+        "INSERT INTO digimon(id, canonical_slug) VALUES(?,?)",
+        [[i, f"d{i}"] for i in range(1, n_layer1 + 2)],
+    )
+    edges = []
+    # layer 1: 2400 edges from center 1 to the 10 layer-1 nodes (under the 2500
+    # edge budget). In layer 2 these are all returned again as seen back-edges.
+    for k in range(240):
+        for j in range(2, n_layer1 + 2):
+            edges.append((1, j, f"t{k}", "synthetic"))
+    conn.executemany(
+        "INSERT INTO evolution_edge(from_digimon_id,to_digimon_id,evolution_type,source) VALUES(?,?,?,?)",
+        edges,
+    )
+    # unseen same-layer edges among the layer-1 nodes (inserted last => higher ids)
+    for a in range(2, n_layer1 + 1):
+        conn.execute(
+            "INSERT INTO evolution_edge(from_digimon_id,to_digimon_id,evolution_type,source) VALUES(?,?,?,?)",
+            [a, a + 1, "layer2", "synthetic"],
+        )
+    conn.commit()
+    g = queries.get_evolution(conn, 1, depth=2)
+    seen_layer2 = {
+        (e["from"], e["to"]) for e in g["edges"] if e["evolution_type"] == "layer2"
+    }
+    # the old LIMIT 100 window fetched only seen back-edges (2400 of them) and
+    # returned zero layer-2 edges without flagging truncation.
+    assert len(seen_layer2) == 9
+    assert g["truncated"] is False
+    conn.close()
+
+
+def test_search_filters_handle_more_than_1000_ranked_ids(fixture_db):
+    """The id filter is chunked, so >1000 ranked ids never exceed SQLite's
+    bound-variable limit; ranking order is preserved."""
+    from apps.api import queries
+
+    _path, conn = fixture_db
+    ranked = [i["id"] for i in conn.execute("SELECT id FROM digimon ORDER BY id")]
+    ranked = (ranked * (1200 // len(ranked) + 1))[:1200]  # >1000 ids, duplicates kept
+    out = queries._apply_search_filters(conn, ranked, level="child")
+    child_ids = {r[0] for r in conn.execute("SELECT id FROM digimon WHERE level='child'")}
+    assert out == [i for i in ranked if i in child_ids]

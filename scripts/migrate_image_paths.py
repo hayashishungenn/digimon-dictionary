@@ -39,7 +39,14 @@ from pipeline.core.images import (
 )
 from pipeline.core.lock import db_lock_path, sync_lock
 from pipeline.core.manifest import stamp_db_hash
-from pipeline.core.schema import checkpoint_and_close, connect, create_schema, verify_integrity
+from pipeline.core.schema import (
+    checkpoint_and_close,
+    connect,
+    connect_readonly,
+    create_schema,
+    readonly_uri,
+    verify_integrity,
+)
 
 logger = logging.getLogger("migrate-image-paths")
 
@@ -73,18 +80,32 @@ def _run(db_path: Path, *, dry_run: bool = False, backup_dir: Path | None = None
         print(f"ERROR: database not found: {db_path}", file=sys.stderr)
         return 1
 
-    # fold WAL so the later backup copy is complete and the DB is self-contained
-    conn = connect(db_path)
-    try:
-        create_schema(conn)  # no-op at v8; migrates an older DB safely
-    finally:
-        conn.close()
-    if not checkpoint_and_close(connect(db_path)):
-        print("ERROR: could not checkpoint the database before migration", file=sys.stderr)
-        return 1
-    if not verify_integrity(db_path):
-        print("ERROR: database failed PRAGMA integrity_check; refusing to migrate", file=sys.stderr)
-        return 1
+    # --dry-run must be read-only: no schema migration, no WAL checkpoint, no
+    # lock file and no backup. Only the real run prepares the DB.
+    if not dry_run:
+        # fold WAL so the later backup copy is complete and the DB is self-contained
+        conn = connect(db_path)
+        try:
+            create_schema(conn)  # no-op at v9; migrates an older DB safely
+        finally:
+            conn.close()
+        if not checkpoint_and_close(connect(db_path)):
+            print("ERROR: could not checkpoint the database before migration", file=sys.stderr)
+            return 1
+        if not verify_integrity(db_path):
+            print("ERROR: database failed PRAGMA integrity_check; refusing to migrate", file=sys.stderr)
+            return 1
+    else:
+        try:
+            probe = connect_readonly(db_path)
+            try:
+                probe.execute("PRAGMA user_version").fetchone()
+                probe.execute("SELECT COUNT(*) FROM digimon_image").fetchone()
+            finally:
+                probe.close()
+        except sqlite3.Error as exc:
+            print(f"ERROR: database unreadable for dry-run: {exc}", file=sys.stderr)
+            return 1
 
     cache_root = image_cache_root(db_path)
 
@@ -103,12 +124,13 @@ def _run(db_path: Path, *, dry_run: bool = False, backup_dir: Path | None = None
         "missing_relative": 0, "missing": 0, "unlocatable": 0, "touched": 0,
     }
 
+    from contextlib import nullcontext
+
+    lock_ctx = nullcontext() if dry_run else sync_lock(db_lock_path(db_path))
     try:
-        with sync_lock(db_lock_path(db_path)):
-            if dry_run:
-                conn = connect(db_path)
-            else:
-                conn = connect(db_path)
+        with lock_ctx:
+            conn = connect_readonly(db_path) if dry_run else connect(db_path)
+            renamed_map: dict[str, str] = {}
             try:
                 rows = conn.execute(
                     """SELECT id, digimon_id, image_type, remote_url, local_path, download_status
@@ -142,17 +164,28 @@ def _run(db_path: Path, *, dry_run: bool = False, backup_dir: Path | None = None
                             )
                         continue
 
-                    file_exists = candidate.is_file()
+                    planned_new = renamed_map.get(rel)
+                    if planned_new is not None:
+                        # An earlier row pointing at the same legacy file already
+                        # renamed it to the canonical name: reuse that mapping
+                        # instead of reporting this row as missing.
+                        file_exists = True
+                    else:
+                        file_exists = candidate.is_file()
                     abs_was = was_absolute(stored)
                     if image_type == "main_image":
                         if file_exists:
-                            new_rel = _canonical_name(digimon_id, remote_url, rel)
-                            if new_rel != rel and (cache_root / new_rel).exists():
-                                new_rel = rel  # collision — keep the existing file name
-                            if new_rel != rel:
-                                stats["renamed_files"] += 1
-                                if not dry_run:
-                                    os.replace(candidate, cache_root / new_rel)
+                            if planned_new is not None:
+                                new_rel = planned_new
+                            else:
+                                new_rel = _canonical_name(digimon_id, remote_url, rel)
+                                if new_rel != rel and (cache_root / new_rel).exists():
+                                    new_rel = rel  # collision — keep the existing file name
+                                if new_rel != rel:
+                                    renamed_map[rel] = new_rel
+                                    stats["renamed_files"] += 1
+                                    if not dry_run:
+                                        os.replace(candidate, cache_root / new_rel)
                             if abs_was:
                                 stats["migrated"] += 1
                             else:
@@ -262,7 +295,7 @@ def to_posix(rel: str) -> str:
 
 
 def _count_bad_paths(db_path: Path) -> int:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect(readonly_uri(db_path), uri=True)
     try:
         con.row_factory = sqlite3.Row
         bad = 0
@@ -282,7 +315,7 @@ def _count_bad_paths(db_path: Path) -> int:
 
 
 def _count_failed_rows(db_path: Path) -> int:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect(readonly_uri(db_path), uri=True)
     try:
         return con.execute(
             "SELECT COUNT(*) FROM digimon_image WHERE download_status='failed'"

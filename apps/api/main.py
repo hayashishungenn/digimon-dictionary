@@ -8,12 +8,12 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field
 
 from pipeline.core.enums import Attribute, Level
+from pipeline.core.schema import readonly_uri
 
 from . import queries
 
@@ -39,18 +40,25 @@ def _db_path() -> Path:
     return Path(os.environ.get("DIGIDEX_DB", str(DEFAULT_DB_PATH)))
 
 
+_LOCAL_REVIEW_ENVS = frozenset({"development", "dev", "local", "test"})
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
 def _review_writes_enabled() -> bool:
     """Whether the unauthenticated review-resolve write endpoint is exposed.
 
-    Default: enabled only outside production. DIGIDEX_ENV=production disables
-    it (403) unless DIGIDEX_ALLOW_REVIEW_WRITES=1 explicitly opts back in —
-    public instances must never expose an unauthenticated write path (P5).
-    DIGIDEX_ENV=development always keeps it available for local tooling.
+    Default-deny (fail-closed): the endpoint is enabled ONLY when
+      * ``DIGIDEX_ENV`` (trimmed, case-insensitive) is an explicit local/dev
+        value — development | dev | local | test — or
+      * ``DIGIDEX_ALLOW_REVIEW_WRITES`` is explicitly set to 1/true/yes/on
+        (the deliberate opt-in for a trusted instance, including production).
+    Unset, misspelled (``prod``), padded-only, or unknown environments stay
+    closed. CORS is never the protection for a write endpoint: a non-browser
+    client bypasses CORS entirely, so the server-side gate is authoritative.
     """
-    env = os.environ.get("DIGIDEX_ENV", "").lower()
-    if env == "production":
-        return os.environ.get("DIGIDEX_ALLOW_REVIEW_WRITES", "").strip() in ("1", "true", "yes")
-    return True
+    env = os.environ.get("DIGIDEX_ENV", "").strip().lower()
+    opt_in = os.environ.get("DIGIDEX_ALLOW_REVIEW_WRITES", "").strip().lower() in _TRUE_ENV_VALUES
+    return env in _LOCAL_REVIEW_ENVS or opt_in
 
 
 def _cors_origins() -> list[str]:
@@ -61,7 +69,7 @@ def _cors_origins() -> list[str]:
     - A literal "*" is refused unless DIGIDEX_ENV=development — the default
       posture never allows arbitrary origins (T5.2).
     """
-    env = os.environ.get("DIGIDEX_ENV", "").lower()
+    env = os.environ.get("DIGIDEX_ENV", "").strip().lower()
     raw = os.environ.get("DIGIDEX_CORS_ORIGINS", "").strip()
     if not raw:
         return list(DEFAULT_CORS_ORIGINS)
@@ -131,7 +139,9 @@ class _CountingConnection(sqlite3.Connection):
 
 
 def _open_readonly(db: Path) -> _CountingConnection:
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, factory=_CountingConnection)
+    # Percent-encoded file:/// URI: paths containing '#', '?', '%' or spaces
+    # must not be misparsed as URI fragments/queries/escapes.
+    conn = sqlite3.connect(readonly_uri(db), uri=True, factory=_CountingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     return conn
@@ -165,6 +175,61 @@ def _db_write() -> Any:
     if not db.exists():
         raise HTTPException(503, "Dataset not synced yet. Run `uv run python scripts/sync_data.py`.")
     return _open_write(db)
+
+
+_MAX_SQLITE_INT = 2**63 - 1
+_MAX_ID_TOKEN_LEN = 19  # 2**63 - 1 has 19 decimal digits
+
+
+def _parse_id_tokens(ids: str, *, limit: int = 500) -> list[int]:
+    """Parse comma-separated non-negative SQLite-safe ids, capped at `limit`.
+
+    Tokens are validated by length/range BEFORE int()/SQL binding: a 5000-digit
+    token would raise ValueError (int max-str-digits) and a 25-digit token would
+    raise OverflowError when bound to SQLite — both used to surface as 500s.
+    Invalid tokens are dropped (P2-04); parsing stops once `limit` valid ids are
+    collected so a huge input string is never fully materialized.
+    """
+    out: list[int] = []
+    for token in ids.split(","):
+        text = token.strip()
+        if not text or len(text) > _MAX_ID_TOKEN_LEN:
+            continue
+        if not (text.isascii() and text.isdigit()):
+            continue
+        value = int(text)
+        if value > _MAX_SQLITE_INT:
+            continue
+        out.append(value)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _csv_cell(value: Any) -> str:
+    """Spreadsheet-safe CSV cell: neutralise formula prefixes with a quote."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+_IMAGE_MEDIA_TYPES = frozenset({
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
+})
+
+
+def _safe_remote_image_url(url: str | None) -> bool:
+    """Only http(s) URLs with a host may be used as an image redirect target."""
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
 
 
 def _thumb_servable(item: dict[str, Any]) -> str | None:
@@ -249,7 +314,7 @@ def list_digimon(
     sort: str = Query(default="name", pattern="^(name|zh|id|debut|recent|level)$"),
     order: str = Query(default="asc", pattern="^(asc|desc)$"),
     limit: int = Query(default=60, ge=1, le=300),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
 ) -> Response:
     conn = _db()
     try:
@@ -292,14 +357,12 @@ def digimon_by_ids(ids: str = Query(..., description="comma-separated digimon id
     page from fetching full details for a whole list (UI-P0-1). Registered
     before ``/api/digimon/{ident}`` so ``by-id`` is not captured as an ident.
     """
-    # ASCII-only digit tokens: str.isdigit() accepts ²/³ etc., which int() then
-    # rejects with a 500 — ignore any token that isn't a plain decimal id
-    # (P2-04). Real negative ids don't exist, so they are dropped too.
-    _ID_TOKEN = re.compile(r"[0-9]+")
-    id_list = [int(x) for x in ids.split(",") if _ID_TOKEN.fullmatch(x.strip())]
+    # ASCII-only digit tokens, length/range-bounded so huge ids can never crash
+    # int() or SQLite binding; parsing stops after 500 valid ids (P2-04 / D3).
+    id_list = _parse_id_tokens(ids, limit=500)
     conn = _db()
     try:
-        items = queries.list_by_ids(conn, id_list[:500])
+        items = queries.list_by_ids(conn, id_list)
         for it in items:
             it["thumbnail"] = _thumb_servable(it)
         return {"items": items}
@@ -507,11 +570,13 @@ def review_export(
                              "detail", "created_at", "resolved_at", "run_id", "note"])
             for it in items:
                 writer.writerow([
-                    it["id"], it["entity_type"], it["entity_id"], it["category"], it["status"],
-                    it["reason"], json.dumps(it["detail"], ensure_ascii=False),
-                    it["created_at"], it["resolved_at"], it["run_id"], it["note"],
+                    _csv_cell(it["id"]), _csv_cell(it["entity_type"]), _csv_cell(it["entity_id"]),
+                    _csv_cell(it["category"]), _csv_cell(it["status"]), _csv_cell(it["reason"]),
+                    _csv_cell(json.dumps(it["detail"], ensure_ascii=False)),
+                    _csv_cell(it["created_at"]), _csv_cell(it["resolved_at"]),
+                    _csv_cell(it["run_id"]), _csv_cell(it["note"]),
                 ])
-            return Response(content=buf.getvalue(), media_type="text/csv",
+            return Response(content=buf.getvalue(), media_type="text/csv; charset=utf-8",
                             headers={"Content-Disposition": "attachment; filename=review_queue.csv"})
         return JSONResponse({"items": items, "count": len(items)})
     finally:
@@ -530,9 +595,11 @@ def resolve_review(review_id: int, body: ResolveReviewRequest) -> dict[str, Any]
     # resolved/wontfix items from the live DB, so a resolution made mid-sync
     # could otherwise be lost when the candidate replaces the DB (P1-01).
     from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
+    from pipeline.core.manifest import stamp_db_hash
 
+    db = _db_path()
     try:
-        with sync_lock(db_lock_path(_db_path())):
+        with sync_lock(db_lock_path(db)):
             conn = _db_write()
             try:
                 try:
@@ -541,9 +608,16 @@ def resolve_review(review_id: int, body: ResolveReviewRequest) -> dict[str, Any]
                     raise HTTPException(422, str(exc)) from exc
                 if row is None:
                     raise HTTPException(404, f"no open review item #{review_id}")
-                return row
             finally:
                 conn.close()
+            # The write changed the published DB bytes; refresh the manifest +
+            # report db_sha so diagnose/publish gates keep describing the live DB
+            # (a failure here does not undo the committed human decision).
+            try:
+                stamp_db_hash(db)
+            except (OSError, ValueError) as exc:
+                logger.warning("review resolve committed but hash refresh failed: %s", exc)
+            return row
     except SyncLockError:
         raise HTTPException(409, "a sync is in progress; retry after it finishes") from None
 
@@ -600,11 +674,22 @@ def digimon_image(ident: str, kind: str):
             cache_root = image_cache_root(_db_path())
             path = resolve_cached_path(cache_root, local)
             if path is not None and path.is_file():
-                media = row["content_type"] or "image/png"
-                return FileResponse(path, media_type=media, headers=_img_headers)
-        if row["remote_url"]:
+                media_base = (row["content_type"] or "").split(";")[0].strip().lower()
+                if media_base in _IMAGE_MEDIA_TYPES:
+                    headers = {**_img_headers, "X-Content-Type-Options": "nosniff"}
+                    return FileResponse(path, media_type=media_base, headers=headers)
+                # Unknown/unsafe MIME (e.g. text/html, image/svg+xml): never render
+                # inline; serve as an opaque attachment with nosniff.
+                headers = {
+                    **_img_headers,
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Disposition": 'attachment; filename="image.bin"',
+                }
+                return FileResponse(path, media_type="application/octet-stream", headers=headers)
+        if _safe_remote_image_url(row["remote_url"]):
             # local cache missing (e.g. not yet downloaded) — load the source URL
-            return RedirectResponse(row["remote_url"], headers=_img_headers)
+            headers = {**_img_headers, "X-Content-Type-Options": "nosniff"}
+            return RedirectResponse(row["remote_url"], headers=headers)
         raise HTTPException(404, "image not available")
     finally:
         conn.close()

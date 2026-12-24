@@ -331,3 +331,75 @@ def test_checkpoint_detects_busy_wal(tmp_path):
     # once the writer releases, a fresh checkpoint succeeds
     conn2 = schema.connect(db)
     assert schema.checkpoint_and_close(conn2) is True
+
+
+def test_migrate_v6_handles_legacy_null_run_id(tmp_path):
+    """v3-v5 source_sync rows created before run_id existed have run_id NULL;
+    the v6 rebuild must not abort with NOT NULL / duplicate PK errors."""
+    db = tmp_path / "v5.sqlite"
+    conn = schema.connect(db)
+    schema.create_schema(conn, backup_on_migration=False)
+    # emulate the v5 source_sync shape (PK source only, nullable run_id)
+    conn.execute("DROP TABLE source_sync")
+    conn.execute(
+        """CREATE TABLE source_sync (
+            source TEXT NOT NULL PRIMARY KEY,
+            run_id TEXT,
+            source_updated_at TEXT, last_seen_at TEXT, started_at TEXT, finished_at TEXT,
+            status TEXT, records INTEGER, parsed_count INTEGER, failed_count INTEGER,
+            raw_completeness INTEGER, content_hash TEXT, payload_hash TEXT, error_summary TEXT
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO source_sync(source, run_id, status, records, content_hash)
+           VALUES('dapi', NULL, 'ok', 12, 'h-old'), ('wikimon', 'run-x', 'ok', 5, 'h-new')"""
+    )
+    conn.execute("PRAGMA user_version = 5")
+    conn.commit()
+
+    schema.create_schema(conn, backup_on_migration=False)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
+    rows = {
+        r["source"]: r for r in conn.execute("SELECT source, run_id, records FROM source_sync")
+    }
+    assert rows["dapi"]["run_id"] == "legacy" and rows["dapi"]["records"] == 12
+    assert rows["wikimon"]["run_id"] == "run-x" and rows["wikimon"]["records"] == 5
+    # v6 history table exists with composite PK
+    pk = [r[1] for r in conn.execute("PRAGMA table_info(source_sync)") if r[5] > 0]
+    assert pk == ["source", "run_id"]
+    conn.close()
+
+
+def test_migrate_v2_chunks_alias_deletes_beyond_variable_limit(tmp_path):
+    """A legacy DB with >32766 duplicate alias rows must migrate via batched
+    deletes (single IN (...) would exceed SQLITE_MAX_VARIABLE_NUMBER)."""
+    conn = sqlite3.connect(tmp_path / "v1.sqlite")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE digimon_alias (
+            id INTEGER PRIMARY KEY, digimon_id INTEGER, alias TEXT, language TEXT,
+            region TEXT, alias_type TEXT, source TEXT, verified INTEGER DEFAULT 0
+        );
+        CREATE TABLE data_conflict (
+            id INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id INTEGER,
+            field TEXT NOT NULL, source_a TEXT, value_a TEXT, source_b TEXT, value_b TEXT,
+            resolution TEXT, resolved INTEGER DEFAULT 0, created_at TEXT
+        );
+        """
+    )
+    n_dup = 33_000
+    conn.executemany(
+        "INSERT INTO digimon_alias(digimon_id, alias, language, alias_type, source, verified) VALUES(1,'Agu','en','official','dapi',0)",
+        [()] * n_dup,
+    )
+    conn.execute(
+        "INSERT INTO digimon_alias(digimon_id, alias, language, alias_type, source, verified) VALUES(1,'Agu','en','dub','wikimon',1)"
+    )
+    conn.commit()
+    schema._migrate_v2(conn)
+    rows = conn.execute("SELECT source, alias_type, verified FROM digimon_alias").fetchall()
+    assert len(rows) == 1
+    assert "dapi" in rows[0]["source"] and "wikimon" in rows[0]["source"]
+    assert rows[0]["verified"] == 1
+    conn.close()

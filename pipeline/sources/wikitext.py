@@ -176,7 +176,10 @@ def _process_wikitext(text: str, depth: int = 0) -> tuple[str, bool]:
     verbatim and flagged so the caller can mark the field for human review —
     never silently dropped (P1-2)."""
     if depth > 12:
-        return text, False  # safety stop
+        # Safety stop: nested templates beyond the limit are kept verbatim; if
+        # any wiki-template markup remains it is unresolved (never silently
+        # treated as clean).
+        return text, "{{" in text
     out: list[str] = []
     unresolved = False
     i = 0
@@ -223,13 +226,30 @@ def _process_wikitext(text: str, depth: int = 0) -> tuple[str, bool]:
                 out.append(text[i])
                 i += 1
                 continue
-            tag = text[i + 1 : end].strip().split()[0].lower().lstrip("/")
+            parts = text[i + 1 : end].strip().split()
+            if not parts:
+                # Empty tag like "<>" or "<   >": not markup — keep it verbatim
+                # instead of crashing on split()[0].
+                out.append(text[i : end + 1])
+                i = end + 1
+                continue
+            raw_tag = text[i : end + 1]
+            tag = parts[0].lower().lstrip("/")
             if tag == "ref":
-                close = text.find("</ref>", end)
+                if raw_tag.rstrip().endswith("/>"):
+                    # Self-closing <ref ... /> has no body to swallow; skip only
+                    # the tag itself (a later <ref>...</ref> stays untouched).
+                    out.append("")
+                    i = end + 1
+                    continue
+                close = text.find("</ref>", end + 1)
                 if close != -1:
-                    end = close + 6
+                    i = close + 6
+                else:
+                    # Unclosed <ref>: drop just the opening tag, keep the body
+                    # (and never leave the '>' delimiter behind).
+                    i = end + 1
                 out.append("")
-                i = end
                 continue
             if tag in ("br", "nowiki", "noinclude", "includeonly", "small", "big", "sup", "sub"):
                 out.append(" " if tag == "br" else "")
@@ -311,9 +331,17 @@ def extract_template(text: str, name: str) -> tuple[list[tuple[str, str]], int] 
     Params are (key, value) pairs split at the top nesting level. Returns None
     if the template is not found. Handles nested braces.
     """
-    start = text.lower().find("{{" + name.lower())
-    if start < 0:
+    # Template-name boundary: "{{Digimon" must not match "{{Digimon2|...}}"
+    # or "{{Digimonlist|...}}"; the name must be followed by whitespace, "|"
+    # (parameters) or "}}" (no parameters).
+    pattern = re.compile(
+        r"\{\{\s*" + re.escape(name) + r"(?=\s*[\|}])",
+        re.IGNORECASE,
+    )
+    match = pattern.search(text)
+    if match is None:
         return None
+    start = match.start()
     # advance past the template name (and optional whitespace after)
     depth = 0
     i = start

@@ -219,3 +219,85 @@ def test_main_refreshes_manifest_and_quality_report(tmp_path):
     assert manifest["database_sha256"] == after
     assert manifest["report_sha256"] == hashlib.sha256(report_path.read_bytes()).hexdigest()
     assert manifest["run_id"] == "sync-r"  # publish identity is preserved
+
+
+def test_rearise_skill_descriptions_are_imported(tmp_path):
+    """P0: the ReArise skills config used `desc_col` while the reader only read
+    `desc_cols`, silently dropping all 2004 descriptions."""
+    conn = _mk_db(tmp_path)
+    lib = _mk_library(tmp_path)
+    ingest(conn, lib, reports_dir=tmp_path / "r")
+    rows = {
+        r["name"]: r["description"]
+        for r in conn.execute(
+            "SELECT name, description FROM game_skill WHERE source='reverse-games:rearise-99.9.0'"
+        )
+    }
+    assert rows["火焰彈"] == "火焰描述"
+    assert rows["普通攻擊"] == "普通攻击描述"
+    conn.close()
+
+
+def test_dry_run_writes_no_report_files(tmp_path):
+    conn = _mk_db(tmp_path)
+    lib = _mk_library(tmp_path)
+    rep = tmp_path / "dry-reports"
+    ingest(conn, lib, dry_run=True, reports_dir=rep)
+    assert not rep.exists()
+    assert conn.execute("SELECT COUNT(*) FROM game_digimon_stats").fetchone()[0] == 0
+    conn.close()
+
+
+def test_rerun_removes_stale_rows_owned_by_the_source(tmp_path):
+    """P1: re-running after the source CSV drops a row must remove the old
+    stats/edge/provenance rows owned by that game (replace semantics)."""
+    conn = _mk_db(tmp_path)
+    lib = _mk_library(tmp_path)
+    rep = tmp_path / "r"
+    ingest(conn, lib, reports_dir=rep)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM game_digimon_stats WHERE digimon_id=2 AND source='reverse-games:rearise-99.9.0'"
+    ).fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM evolution_edge WHERE source='reverse-games:rearise-99.9.0'"
+    ).fetchone()[0] == 2
+
+    # drop greymon from ReArise entities and all ReArise edges from the source
+    _write(
+        lib / "表/01_ReArise/Entity_DigimonMaster.csv",
+        ["digimon_id", "name_zh_tw", "name_en", "name_ko", "attack_type", "model_asset"],
+        [
+            ["100", "亞古獸", "Agumon", "아구몬", "1", "m/agumon"],
+            ["300", "未知獸", "Unknownmon", "미지몬", "1", "m/x"],
+            ["400", "Ambimon", "", "", "1", "m/amb"],
+        ],
+    )
+    _write(
+        lib / "进化链/evolution_edges_all.csv",
+        ["game", "edge_kind", "from_id", "from_name", "to_id", "to_name", "extra1", "extra2", "source"],
+        [["源码1.12", "evolve", "2000101", "亚古兽", "3000101", "暴龙兽", "star_step=", "items=[]", "CSVPetEvolve"]],
+    )
+    s2 = ingest(conn, lib, reports_dir=rep)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM game_digimon_stats WHERE digimon_id=2 AND source='reverse-games:rearise-99.9.0'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM provenance WHERE entity_type='game_digimon_stats' AND source='reverse-games:rearise-99.9.0' "
+        "AND entity_id NOT IN (SELECT id FROM game_digimon_stats)"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM evolution_edge WHERE source='reverse-games:rearise-99.9.0'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM provenance WHERE source='reverse-games:rearise-99.9.0' "
+        "AND entity_type='evolution_edge'"
+    ).fetchone()[0] == 0
+    # the corroborating source no longer has an orphan provenance row
+    assert conn.execute(
+        "SELECT COUNT(*) FROM provenance WHERE source LIKE 'reverse-games:%' "
+        "AND entity_type='evolution_edge' AND entity_id NOT IN (SELECT id FROM evolution_edge)"
+    ).fetchone()[0] == 0
+    # src112's edge was only a corroboration of the ReArise row, so no owned row remains
+    assert conn.execute("SELECT COUNT(*) FROM evolution_edge").fetchone()[0] == 0
+    assert s2["games"]["rearise-99.9.0"]["stats_rows"] == 1
+    conn.close()

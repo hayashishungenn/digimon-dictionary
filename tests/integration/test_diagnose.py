@@ -196,6 +196,7 @@ def test_diagnose_quality_report_uses_target_db_reports_dir(tmp_path, capsys):
 def _diagnose_report() -> dict:
     return {
         "quality_report_matches_db": True,
+        "database": {"exists": True, "integrity_ok": True},
         "manifest_consistency": {
             "manifest_present": True,
             "database_sha256_matches_db": True,
@@ -249,11 +250,15 @@ def test_self_check_accepts_ok_and_skipped_image_stage(tmp_path, monkeypatch, ca
     "report_sha256_matches_report",
     "report_db_sha256_matches_db",
     "schema_version_matches_db",
+    "database_exists",
+    "integrity_ok",
 ])
 def test_self_check_rejects_non_true_required_fields(tmp_path, monkeypatch, capsys, key, bad_value):
     report = _diagnose_report()
     if key == "quality_report_matches_db":
         report[key] = bad_value
+    elif key in ("database_exists", "integrity_ok"):
+        report["database"]["exists" if key == "database_exists" else "integrity_ok"] = bad_value
     else:
         report["manifest_consistency"][key] = bad_value
     ok = _run_diagnose_step_with_json(tmp_path, monkeypatch, report)
@@ -271,11 +276,15 @@ def test_self_check_rejects_non_true_required_fields(tmp_path, monkeypatch, caps
     "report_sha256_matches_report",
     "report_db_sha256_matches_db",
     "schema_version_matches_db",
+    "database_exists",
+    "integrity_ok",
 ])
 def test_self_check_rejects_missing_required_fields(tmp_path, monkeypatch, capsys, key):
     report = _diagnose_report()
     if key == "quality_report_matches_db":
         report.pop(key)
+    elif key in ("database_exists", "integrity_ok"):
+        report["database"].pop("exists" if key == "database_exists" else "integrity_ok")
     else:
         report["manifest_consistency"].pop(key)
     ok = _run_diagnose_step_with_json(tmp_path, monkeypatch, report)
@@ -366,3 +375,11 @@ def test_self_check_rejects_uncommitted_manifest_from_real_diagnose(tmp_path, mo
     out = capsys.readouterr().out
     assert ok is False
     assert "state_committed" in out
+
+
+def test_self_check_rejects_missing_database_section(tmp_path, monkeypatch, capsys):
+    report = _diagnose_report()
+    report.pop("database")
+    ok = _run_diagnose_step_with_json(tmp_path, monkeypatch, report)
+    assert ok is False
+    capsys.readouterr()

@@ -55,7 +55,8 @@ def _run(cmd: list[str]) -> str:
     if resolved:
         cmd = [resolved, *cmd[1:]]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                             encoding="utf-8", errors="replace")
         return (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr) else "?"
     except (OSError, subprocess.SubprocessError):
         return "(not found)"
@@ -66,58 +67,62 @@ def _db_info(db: Path) -> dict:
         return {"exists": False}
     info: dict = {"exists": True, "size_bytes": db.stat().st_size}
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        from pipeline.core.schema import readonly_uri
+
+        conn = sqlite3.connect(readonly_uri(db), uri=True)
         conn.row_factory = sqlite3.Row
-        info["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
-        info["integrity_ok"] = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        snap = conn.execute(
-            "SELECT snapshot_date, official_count, extended_count, total_count "
-            "FROM snapshot ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if snap:
-            info["snapshot_date"] = snap["snapshot_date"]
-            info["counts"] = {
-                "official": snap["official_count"], "extended": snap["extended_count"],
-                "total": snap["total_count"],
+        try:
+            info["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
+            info["integrity_ok"] = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            snap = conn.execute(
+                "SELECT snapshot_date, official_count, extended_count, total_count "
+                "FROM snapshot ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if snap:
+                info["snapshot_date"] = snap["snapshot_date"]
+                info["counts"] = {
+                    "official": snap["official_count"], "extended": snap["extended_count"],
+                    "total": snap["total_count"],
+                }
+            img = conn.execute(
+                "SELECT download_status, COUNT(*) c FROM digimon_image GROUP BY download_status"
+            ).fetchall()
+            info["images_by_status"] = {r["download_status"]: r["c"] for r in img}
+            img_missing = conn.execute(
+                "SELECT COUNT(*) FROM digimon WHERE main_image IS NULL OR TRIM(main_image)=''"
+            ).fetchone()[0]
+            info["digimon_without_main_image"] = img_missing
+            # P0-1 image path contract: local_path / thumbnails must be cache-root
+            # RELATIVE (or NULL). Count violations so the baseline can prove the
+            # migration converged.
+            abs_paths = 0
+            total_paths = 0
+            for (local_path,) in conn.execute(
+                "SELECT local_path FROM digimon_image WHERE local_path IS NOT NULL"
+            ).fetchall():
+                total_paths += 1
+                if _is_bad_stored_path(local_path):
+                    abs_paths += 1
+            thumb_rows = conn.execute(
+                "SELECT COUNT(*) FROM digimon_image WHERE image_type='thumbnail'"
+            ).fetchone()[0]
+            digi_thumbs = conn.execute(
+                "SELECT COUNT(*) FROM digimon WHERE thumbnail IS NOT NULL AND TRIM(thumbnail) != ''"
+            ).fetchone()[0]
+            info["image_path_contract"] = {
+                "absolute_local_paths": abs_paths,
+                "relative_local_paths": total_paths - abs_paths,
+                "thumbnails_in_db": thumb_rows,
+                "digimon_with_thumbnail": digi_thumbs,
             }
-        img = conn.execute(
-            "SELECT download_status, COUNT(*) c FROM digimon_image GROUP BY download_status"
-        ).fetchall()
-        info["images_by_status"] = {r["download_status"]: r["c"] for r in img}
-        img_missing = conn.execute(
-            "SELECT COUNT(*) FROM digimon WHERE main_image IS NULL OR TRIM(main_image)=''"
-        ).fetchone()[0]
-        info["digimon_without_main_image"] = img_missing
-        # P0-1 image path contract: local_path / thumbnails must be cache-root
-        # RELATIVE (or NULL). Count violations so the baseline can prove the
-        # migration converged.
-        abs_paths = 0
-        total_paths = 0
-        for (local_path,) in conn.execute(
-            "SELECT local_path FROM digimon_image WHERE local_path IS NOT NULL"
-        ).fetchall():
-            total_paths += 1
-            if _is_bad_stored_path(local_path):
-                abs_paths += 1
-        thumb_rows = conn.execute(
-            "SELECT COUNT(*) FROM digimon_image WHERE image_type='thumbnail'"
-        ).fetchone()[0]
-        digi_thumbs = conn.execute(
-            "SELECT COUNT(*) FROM digimon WHERE thumbnail IS NOT NULL AND TRIM(thumbnail) != ''"
-        ).fetchone()[0]
-        info["image_path_contract"] = {
-            "absolute_local_paths": abs_paths,
-            "relative_local_paths": total_paths - abs_paths,
-            "thumbnails_in_db": thumb_rows,
-            "digimon_with_thumbnail": digi_thumbs,
-        }
-        run = conn.execute(
-            "SELECT run_id, status, sources, snapshot_date, started_at, finished_at "
-            "FROM sync_run ORDER BY run_id DESC LIMIT 1"
-        ).fetchone()
-        if run:
-            info["last_sync"] = dict(run)
-        conn.close()
+            run = conn.execute(
+                "SELECT run_id, status, sources, snapshot_date, started_at, finished_at "
+                "FROM sync_run ORDER BY run_id DESC LIMIT 1"
+            ).fetchone()
+            if run:
+                info["last_sync"] = dict(run)
+        finally:
+            conn.close()
     except sqlite3.Error as exc:
         info["error"] = str(exc)
     return info

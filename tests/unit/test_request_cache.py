@@ -69,7 +69,7 @@ def test_conditional_revalidation_304_serves_cache(tmp_path):
     assert r.from_cache is True
 
 
-def test_retry_after_seconds_capped(tmp_path):
+def test_retry_after_seconds_capped(tmp_path, monkeypatch):
     def handler(req, n):
         if n == 1:
             return httpx.Response(429, content=b"", headers={"Retry-After": "9999"})
@@ -81,13 +81,9 @@ def test_retry_after_seconds_capped(tmp_path):
     # full path: retries once (delay capped in practice via monkeypatch below)
     f = _fetcher(handler, tmp_path)
     import pipeline.core.request as rq
-    orig_sleep = rq.time.sleep
     sleeps: list[float] = []
-    rq.time.sleep = lambda s: sleeps.append(s)  # type: ignore[misc]
-    try:
-        r = f.get("https://example.test/x")
-    finally:
-        rq.time.sleep = orig_sleep  # type: ignore[misc]
+    monkeypatch.setattr(rq, "_sleep", lambda s: sleeps.append(s))
+    r = f.get("https://example.test/x")
     assert r.content == b"ok"
     assert sleeps and sleeps[0] == 120.0
 

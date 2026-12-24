@@ -131,3 +131,50 @@ def test_strip_markup_backward_compat():
     assert wikitext.strip_markup("[[Koromon]]<ref>''X''</ref>") == "Koromon"
     assert wikitext.strip_markup("'''[[Greymon]]'''") == "Greymon"
     assert wikitext.strip_markup("{{JP}} {{ETY|Agu}}") == "Japanese Agu"
+
+
+# ---------------------------------------------------------------------------
+# Helium P0/P1: empty tags, self-closing/unclosed refs, template boundaries.
+# ---------------------------------------------------------------------------
+def test_clean_empty_angle_brackets_no_crash():
+    text, unresolved = wikitext.clean_wikitext("a <> b and c <   > d")
+    assert unresolved is False
+    assert "<>" in text and "<   >" in text
+
+
+def test_clean_self_closing_ref_does_not_swallow_following_text():
+    text, unresolved = wikitext.clean_wikitext('alpha <ref name="a"/> beta <ref>note</ref>')
+    assert unresolved is False
+    assert "alpha" in text and "beta" in text
+    assert "note" not in text and "<ref" not in text
+    # no leftover '>' delimiter from the self-closing tag
+    assert ">" not in text
+
+
+def test_clean_unclosed_ref_drops_only_the_opening_tag():
+    text, _ = wikitext.clean_wikitext('alpha <ref name="a"/> beta')
+    assert text.strip() == "alpha  beta" or text.strip() == "alpha beta"
+    assert ">" not in text
+    text2, _ = wikitext.clean_wikitext("x<ref name='a'>body text")
+    assert "body text" in text2 and ">" not in text2
+
+
+def test_extract_template_requires_name_boundary():
+    # {{Digimon2|a=1}} must not be mistaken for {{Digimon|...}}
+    text = "{{Digimon2|a=1}}{{Digimon|b=2}}"
+    params, end = wikitext.extract_template(text, "Digimon")
+    assert params is not None and dict(params) == {"b": "2"}
+    assert text[end - 2:end] == "}}"
+    # no-parameter template is matched exactly at its boundary
+    assert wikitext.extract_template("{{Digimon2|x}}{{Digimon}}", "Digimon")[0] == []
+    assert wikitext.extract_template("{{Digimon2|x}}", "Digimon") is None
+    # prefix of a longer name in the middle of the text is ignored too
+    assert wikitext.extract_template("{{Digimonlist|x}} {{Digimon|ok=1}}", "Digimon")[0] == [("ok", "1")]
+
+
+def test_deep_template_nesting_is_flagged_unresolved():
+    deep = "{{x|" * 14 + "y" + "}}" * 14
+    text, unresolved = wikitext.clean_wikitext(deep)
+    assert unresolved is True
+    assert "{{" in text
+    assert wikitext.clean_wikitext("") == ("", False)

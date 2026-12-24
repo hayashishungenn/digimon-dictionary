@@ -32,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pipeline.core.config import DB_PATH
-from pipeline.core.schema import connect
+from pipeline.core.schema import connect_readonly
 
 FIXED = [
     "Agumon", "Gabumon", "Greymon", "WarGreymon", "Omegamon", "Tailmon", "Angewomon",
@@ -79,7 +79,7 @@ def _resolve_fixed(conn: sqlite3.Connection, name: str) -> int | None:
     if row:
         return row["id"]
     row = conn.execute(
-        "SELECT id FROM digimon WHERE name_en LIKE ? COLLATE NOCASE LIMIT 1",
+        "SELECT id FROM digimon WHERE name_en LIKE ? COLLATE NOCASE ORDER BY id LIMIT 1",
         [f"%{name}%"],
     ).fetchone()
     return row["id"] if row else None
@@ -111,12 +111,12 @@ def check_digimon(conn: sqlite3.Connection, digimon_id: int) -> dict:
     ).fetchone()[0]
 
     present = {
-        "zh_cn": bool(d["name_zh_cn"]),
-        "en": bool(d["name_en"]),
-        "ja": bool(d["name_ja"]),
-        "level": bool(d["level"]) and d["level"] != "unknown",
-        "attribute": bool(d["attribute"]) and d["attribute"] != "unknown",
-        "image": bool(d["main_image"]),
+        "zh_cn": bool((d["name_zh_cn"] or "").strip()),
+        "en": bool((d["name_en"] or "").strip()),
+        "ja": bool((d["name_ja"] or "").strip()),
+        "level": bool((d["level"] or "").strip()) and d["level"] != "unknown",
+        "attribute": bool((d["attribute"] or "").strip()) and d["attribute"] != "unknown",
+        "image": bool((d["main_image"] or "").strip()),
         "skills": n_skills > 0,
         "profile": bool(has_profile),
     }
@@ -197,8 +197,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: database not found: {args.db} (run sync_data.py first)",
               file=sys.stderr)
         return 2
+    if args.n < 0:
+        print("error: --n must be >= 0", file=sys.stderr)
+        return 2
 
-    conn = connect(args.db)
+    # Read-only gate: never open the live DB read/write just to sample it.
+    conn = connect_readonly(args.db)
     try:
         total = conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]
         snap = conn.execute(

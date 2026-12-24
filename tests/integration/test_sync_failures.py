@@ -617,7 +617,7 @@ def test_image_stage_checkpoint_failure_not_ok(env_db, tmp_path, monkeypatch):
 
     # an image stage that touches the live DB so the pre/post file hashes differ
     def fake_ensure_thumbnails(conn, force=False):
-        conn.execute("UPDATE digimon SET updated_at=datetime('now') WHERE id=1")
+        conn.execute("UPDATE digimon SET thumbnail='thumbs/digi_00001.png' WHERE id=1")
         conn.commit()
         return (0, 0)
 
@@ -641,7 +641,7 @@ def test_image_stage_restamp_failure_not_ok(env_db, tmp_path, monkeypatch):
     import scripts.download_images as dl
 
     def fake_ensure_thumbnails(conn, force=False):
-        conn.execute("UPDATE digimon SET updated_at=datetime('now') WHERE id=1")
+        conn.execute("UPDATE digimon SET thumbnail='thumbs/digi_00001.png' WHERE id=1")
         conn.commit()
         return (0, 0)
 
@@ -1139,3 +1139,107 @@ def test_resolved_review_item_survives_rebuild(env_db, tmp_path):
     assert rows[0]["status"] == "resolved"
     assert rows[0]["note"] == "reviewed by human"
     assert rows[0]["fingerprint"] == row["fingerprint"]
+
+
+# ---------------------------------------------------------------------------
+# Helium P1: --force cache cleanup under lock; empty sources; ReportPublishError
+# draft manifest + recovery; --images no-op bypass.
+# ---------------------------------------------------------------------------
+def test_force_does_not_clear_cache_while_another_sync_holds_lock(env_db, tmp_path):
+    from pipeline.core.lock import SyncLock, db_lock_path
+
+    cache_dir = tmp_path / ".http_cache"
+    cache_dir.mkdir()
+    sentinel = cache_dir / "sentinel.txt"
+    sentinel.write_text("in use", "utf-8")
+    before = db_hash(env_db)
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    with SyncLock(db_lock_path(env_db)):
+        rc = sync_data.run(["--sources", "dapi", "--force"], loader=loader,
+                           reports_dir=tmp_path / "reports")
+    assert rc == 1
+    assert sentinel.read_text("utf-8") == "in use"
+    assert db_hash(env_db) == before
+
+
+@pytest.mark.parametrize("raw", ["", "   ", " , "])
+def test_empty_sources_rejected(env_db, tmp_path, raw):
+    before = db_hash(env_db)
+    rc = sync_data.run(["--sources", raw], loader=make_loader({}),
+                       reports_dir=tmp_path / "reports")
+    assert rc == 1
+    assert db_hash(env_db) == before
+    assert not (tmp_path / "digidex.candidate.sqlite").exists()
+
+
+def test_report_promotion_failure_writes_draft_manifest_and_next_run_recovers(
+    env_db, tmp_path, monkeypatch, caplog
+):
+    """P1-2: DB published but JSON report promotion failed -> a draft manifest
+    (state_committed=false, report_sha256=null) is written; the next sync
+    reconciles it (regenerates the report) instead of wrongly taking no-op."""
+    json_target = tmp_path / "reports" / "data-quality.json"
+    real_replace = os.replace
+    fail = {"on": True}
+
+    def flaky_replace(src, dst):
+        if fail["on"] and os.path.normpath(str(dst)) == os.path.normpath(str(json_target)):
+            raise OSError("simulated lock on data-quality.json")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    rc = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports)
+    assert rc == 1
+    published = db_hash(env_db)
+    mpath = manifest_path_for(env_db)
+    draft = read_manifest(mpath)
+    assert draft["state_committed"] is False
+    assert draft["database_sha256"] == published
+    assert draft["report_sha256"] is None
+    assert (reports / ".staging" / "data-quality.json").exists()
+
+    # next run with the fault cleared: reconciles the draft, regenerates report,
+    # does not rebuild (no-op after recovery) and leaves a consistent manifest
+    fail["on"] = False
+    rc2 = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports)
+    assert rc2 == 0
+    assert db_hash(env_db) == published
+    healed = read_manifest(mpath)
+    assert healed["state_committed"] is True
+    assert healed["database_sha256"] == published
+    report_path = reports / "data-quality.json"
+    assert report_path.exists()
+    import hashlib as _hl
+    assert healed["report_sha256"] == _hl.sha256(report_path.read_bytes()).hexdigest()
+    cons = consistency_report(env_db)
+    assert cons["database_sha256_matches_db"] is True
+    assert cons["report_sha256_matches_report"] is True
+    assert cons["report_db_sha256_matches_db"] is True
+
+
+def test_images_flag_bypasses_incremental_noop_when_stage_not_ok(env_db, tmp_path, monkeypatch):
+    """P1-4: an unchanged source payload must not short-circuit --images when
+    the previous publish did not complete the image stage."""
+    import scripts.download_images as dl
+
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+    first = read_manifest(manifest_path_for(env_db))
+    assert first["image_stage"] == "skipped"
+
+    calls = {"download": 0}
+
+    def fake_download_all(db_path):
+        calls["download"] += 1
+        return (0, 0, 0)
+
+    monkeypatch.setattr(dl, "download_all", fake_download_all)
+    monkeypatch.setattr(dl, "ensure_thumbnails", lambda conn, force=False: (0, 0))
+    rc = sync_data.run(["--sources", "dapi", "--images"], loader=loader, reports_dir=reports)
+    assert rc == 0
+    assert calls["download"] == 1
+    second = read_manifest(manifest_path_for(env_db))
+    assert second["image_stage"] == "ok"

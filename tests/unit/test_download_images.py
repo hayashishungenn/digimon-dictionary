@@ -298,3 +298,107 @@ def test_backfill_metadata(tmp_path):
     assert row["content_type"] == "image/png"
     assert row["fetched_at"]
     conn.close()
+
+# ---------------------------------------------------------------------------
+# Helium P1: --force re-download, BMP/VP8X/Pillow dimensions, corrupt thumbnail
+# regeneration, unreadable existing file no longer aborts the batch.
+# ---------------------------------------------------------------------------
+def test_force_redownloads_already_downloaded_rows(tmp_path):
+    cache_root = _cache_root(tmp_path)
+    db = tmp_path / "db.sqlite"
+    url = "https://digi-api.com/a.png"
+    _setup_db(db, [(1, url)])
+    ok1 = FetchResult(url=url, status_code=200, content=make_png(16, 16), content_type="image/png")
+    fetcher = FakeFetcher({url: ok1})
+    assert dl.download_all(db, fetcher=fetcher, cache_root=cache_root) == (1, 0, 0)
+    first = _image_rows(db)[0]
+    assert first["download_status"] == "downloaded"
+
+    # without force: nothing left to do
+    fetcher2 = FakeFetcher({url: ok1})
+    assert dl.download_all(db, fetcher=fetcher2, cache_root=cache_root) == (0, 0, 0)
+
+    # with force: the downloaded row IS re-fetched and its file+sha updated
+    ok2 = FetchResult(url=url, status_code=200, content=make_png(48, 48), content_type="image/png")
+    fetcher3 = FakeFetcher({url: ok2})
+    assert dl.download_all(db, fetcher=fetcher3, force=True, cache_root=cache_root) == (1, 0, 0)
+    second = _image_rows(db)[0]
+    assert second["download_status"] == "downloaded"
+    assert second["sha256"] == dl.sha256_of(make_png(48, 48))
+    assert second["sha256"] != first["sha256"]
+
+
+def test_image_dimensions_bmp_vp8x_and_pillow_fallback():
+    import struct
+    from io import BytesIO
+
+    from PIL import Image
+
+    # BITMAPINFOHEADER (40-byte DIB): width/height at bytes 18..26
+    bmp = b"BM" + b"\x00" * 12 + b"\x28\x00\x00\x00" + struct.pack("<ii", 120, 80) + b"\x00" * 32
+    assert dl._image_dimensions(bmp) == (120, 80)
+
+    # Extensible WebP VP8X: 24-bit (width-1), (height-1) at offsets 24..30
+    vp8x = (
+        b"RIFF" + (22).to_bytes(4, "little") + b"WEBP" + b"VP8X"
+        + (10).to_bytes(4, "little") + b"\x00" * 4
+        + (199).to_bytes(3, "little") + (149).to_bytes(3, "little")
+    )
+    assert dl._image_dimensions(vp8x) == (200, 150)
+
+    # Pillow fallback for a format with no header branch (TIFF here; also the
+    # path used for AVIF when the installed Pillow supports it)
+    buf = BytesIO()
+    Image.new("RGB", (37, 19)).save(buf, format="TIFF")
+    assert dl._image_dimensions(buf.getvalue()) == (37, 19)
+    assert dl._image_dimensions(b"not an image") is None
+
+
+def test_ensure_thumbnails_regenerates_corrupt_existing_file(tmp_path):
+    cache_root = _cache_root(tmp_path)
+    db = tmp_path / "db.sqlite"
+    _downloaded_main_db(db, 1, real_png(200, 150), "main.png")
+    bad = cache_root / "thumbs" / "digi_00001.png"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"")  # 0-byte residue from an interrupted write
+    conn = connect(db)
+    try:
+        derived, failed = dl.ensure_thumbnails(conn, cache_root=cache_root)
+    finally:
+        conn.close()
+    assert derived == 1 and failed == 0
+    data = bad.read_bytes()
+    dims = dl._image_dimensions(data)
+    assert dims is not None and dims[0] <= 128 and dims[1] <= 128
+    conn = connect(db)
+    row = conn.execute(
+        "SELECT download_status, width, height FROM digimon_image WHERE digimon_id=1 AND image_type='thumbnail'"
+    ).fetchone()
+    conn.close()
+    assert row["download_status"] == "downloaded" and row["width"] == dims[0]
+
+
+def test_download_all_survives_unreadable_existing_file(tmp_path, monkeypatch):
+    from pathlib import Path as _Path
+
+    cache_root = _cache_root(tmp_path)
+    db = tmp_path / "db.sqlite"
+    url = "https://digi-api.com/a.png"
+    _setup_db(db, [(1, url)])
+    local = cache_root / dl._local_path(1, url)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(b"old-but-unreadable")
+    orig_read = _Path.read_bytes
+
+    def fake_read(self):
+        if _Path(self) == _Path(local):
+            raise PermissionError("simulated unreadable file")
+        return orig_read(self)
+
+    monkeypatch.setattr(_Path, "read_bytes", fake_read)
+    fresh = FetchResult(url=url, status_code=200, content=make_png(8, 8), content_type="image/png")
+    done, refused, failed = dl.download_all(
+        db, fetcher=FakeFetcher({url: fresh}), cache_root=cache_root
+    )
+    assert (done, refused, failed) == (1, 0, 0)
+    assert orig_read(local) == make_png(8, 8)

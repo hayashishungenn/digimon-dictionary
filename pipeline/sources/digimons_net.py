@@ -95,8 +95,11 @@ class DigimonsNetAdapter(SourceAdapter):
             if level:
                 rec.level_raw = level
             records.append(rec)
-        save_raw("digimons_net", "records", [r.source_id for r in records],
+        # Index of slugs only — NOT records.json (that file has the
+        # SourceDigimon-dict schema written by save_records/load_records).
+        save_raw("digimons_net", "records_index", [r.source_id for r in records],
                  meta={"source_url": f"{BASE}/sort.html", "count": len(records)})
         df.close()
+        self._report(parsed=len(records), expected=len(records), complete=True)
         logger.info("digimons_net: %d records from sort index", len(records))
         return records

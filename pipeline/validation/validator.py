@@ -19,7 +19,7 @@ from pipeline.core.enums import (
     RelationType,
     SkillType,
 )
-from pipeline.core.schema import connect
+from pipeline.core.schema import connect_readonly
 
 # Fixed digimon that must be spot-verified in every report (spec §63).
 FIXED_SAMPLE = [
@@ -627,7 +627,9 @@ def to_markdown(report: dict[str, Any]) -> str:
 def run_and_write(db_path: Path, reports_dir: Path | None = None) -> dict[str, Any]:
     from datetime import datetime
 
-    conn = connect(db_path)
+    # Validation is a read-only gate: never open the target read/write (which
+    # would create an empty DB for a missing path or touch WAL metadata).
+    conn = connect_readonly(db_path)
     try:
         report = validate(conn)
     finally:

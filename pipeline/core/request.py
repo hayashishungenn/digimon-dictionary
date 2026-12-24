@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import random
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -29,30 +31,57 @@ from .config import (
 
 logger = logging.getLogger(__name__)
 
+# Indirection for tests: a deterministic fake clock can patch these two names
+# without touching the interpreter-wide `time` module.
+_monotonic = time.monotonic
+_sleep = time.sleep
+
+
+def _validate_rate(rate_per_second: float) -> float:
+    """Return a finite positive rate, or raise ValueError.
+
+    ``bool`` is rejected explicitly (it is an ``int`` subclass). NaN/inf and
+    zero/negative rates would make TokenBucket wait forever or divide by zero,
+    so they fail fast at construction instead of silently hanging a sync.
+    """
+    if isinstance(rate_per_second, bool) or not isinstance(rate_per_second, (int, float)):
+        raise ValueError(f"rate_per_second must be a finite positive number, got {rate_per_second!r}")
+    rate = float(rate_per_second)
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError(f"rate_per_second must be a finite positive number, got {rate_per_second!r}")
+    return rate
+
 
 class TokenBucket:
-    """Simple thread-safe token bucket for rate limiting."""
+    """Thread-safe token bucket for rate limiting.
+
+    The capacity is at least one token, so a sub-1 req/s rate (e.g. 0.5) still
+    accumulates a whole token after waiting instead of blocking forever.
+    ``acquire()`` blocks until a token is taken and returns True; with
+    ``block=False`` it never sleeps and returns False when no token is
+    available (the caller must not assume a token was acquired in that case).
+    """
 
     def __init__(self, rate_per_second: float) -> None:
-        self._rate = max(rate_per_second, 1e-6)
-        self._capacity = self._rate
+        self._rate = _validate_rate(rate_per_second)
+        self._capacity = max(1.0, self._rate)
         self._tokens = self._capacity
-        self._updated = time.monotonic()
+        self._updated = _monotonic()
         self._lock = threading.Lock()
 
-    def acquire(self, block: bool = True) -> None:
+    def acquire(self, block: bool = True) -> bool:
         while True:
             with self._lock:
-                now = time.monotonic()
+                now = _monotonic()
                 self._tokens = min(self._capacity, self._tokens + (now - self._updated) * self._rate)
                 self._updated = now
                 if self._tokens >= 1.0:
                     self._tokens -= 1.0
-                    return
+                    return True
+                if not block:
+                    return False
                 wait = (1.0 - self._tokens) / self._rate
-            if not block:
-                return
-            time.sleep(wait)
+            _sleep(wait)
 
 
 def _backoff_delay(attempt: int, base: float = 0.8, max_delay: float = 20.0) -> float:
@@ -105,7 +134,7 @@ class Fetcher:
         headers: dict[str, str] | None = None,
         force: bool = False,
     ) -> None:
-        self._rate_per_second = rate_per_second
+        self._rate_per_second = _validate_rate(rate_per_second)
         self._buckets: dict[str, TokenBucket] = {}
         self._buckets_lock = threading.Lock()
         self._timeout = timeout
@@ -191,9 +220,22 @@ class Fetcher:
                 "last_modified": result.last_modified,
             }
             path = self._cache_path(key)
-            tmp = path.with_name(f".{path.name}.tmp")
-            tmp.write_text(json.dumps(meta), "utf-8")
-            os.replace(tmp, path)
+            # Unique temp file per writer: concurrent threads fetching the same
+            # URL must never race over one fixed .tmp name (one could replace
+            # or unlink the other's partial file before os.replace).
+            fd, tmp_name = tempfile.mkstemp(
+                dir=self._cache_dir, prefix=f".{path.name}.", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(meta))
+                os.replace(tmp_name, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except OSError:
             logger.warning("Failed to write HTTP cache for %s", result.url)
 
@@ -242,7 +284,7 @@ class Fetcher:
                 if resp.status_code in (429, 500, 502, 503, 504):
                     # Server-busy / rate-limited: honor Retry-After, else backoff.
                     if attempt < retries:
-                        time.sleep(self._retry_after_delay(resp, attempt))
+                        _sleep(self._retry_after_delay(resp, attempt))
                         continue
                 resp.raise_for_status()
                 result = FetchResult(
@@ -263,17 +305,17 @@ class Fetcher:
                     # Permanent miss: do not retry, do not cache.
                     raise
                 if attempt < retries:
-                    time.sleep(_backoff_delay(attempt))
+                    _sleep(_backoff_delay(attempt))
                     continue
             except httpx.HTTPError as exc:
                 last_exc = exc
                 if attempt < retries:
-                    time.sleep(_backoff_delay(attempt))
+                    _sleep(_backoff_delay(attempt))
                     continue
             except Exception as exc:  # pragma: no cover - defensive
                 last_exc = exc
                 if attempt < retries:
-                    time.sleep(_backoff_delay(attempt))
+                    _sleep(_backoff_delay(attempt))
                     continue
         raise httpx.HTTPError(f"Failed to fetch {url} after {retries + 1} attempts: {last_exc!r}") from last_exc
 

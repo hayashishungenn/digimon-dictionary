@@ -75,8 +75,10 @@ class SyncState:
         """
         import sqlite3
 
+        from .schema import readonly_uri
+
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = sqlite3.connect(readonly_uri(db_path), uri=True)
             conn.row_factory = sqlite3.Row
             try:
                 run = conn.execute(

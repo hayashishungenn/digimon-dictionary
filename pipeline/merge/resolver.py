@@ -85,22 +85,34 @@ class EvolutionResolver:
             self._by_slug[r["canonical_slug"]] = r["id"]
             for col in ("name_en", "name_ja", "name_romanized", "name_zh_cn"):
                 v = r[col]
-                if v:
-                    self._names.setdefault(naming.normalize_key(v), r["id"])
+                if not v:
+                    continue
+                key = naming.normalize_key_zh(v) if col == "name_zh_cn" else naming.normalize_key(v)
+                self._names.setdefault(key, r["id"])
+                # Also index the generic form so refs that mix scripts still
+                # resolve (normalize_key_zh simplifies first, so both forms of
+                # a Chinese name land on the same simplified key).
+                self._names.setdefault(naming.normalize_key(v), r["id"])
+
+    def _lookup_name(self, ref: str) -> int | None:
+        return (
+            self._names.get(naming.normalize_key(ref))
+            or self._names.get(naming.normalize_key_zh(ref))
+        )
 
     # ------------------------------------------------------------------ API
     def resolve_source(self, source: str, ref: str) -> int | None:
         """Resolve one source-local reference to a digimon id."""
         if source == "dapi":
-            return self._dapi.get(int(ref)) if ref.isdigit() else None
+            return self._dapi.get(int(ref)) if (ref.isascii() and ref.isdigit()) else None
         if source == "official":
-            return self._official.get(ref) or self._names.get(naming.normalize_key(ref))
+            return self._official.get(ref) or self._lookup_name(ref)
         if source == "wikimon":
             if ref in self._wikimon:
                 return self._wikimon[ref]
-            return self._names.get(naming.normalize_key(ref))
+            return self._lookup_name(ref)
         # digimons_net / digidb reference by name
-        return self._names.get(naming.normalize_key(ref))
+        return self._lookup_name(ref)
 
     def _upsert_edge(self, from_id: int, to_id: int, etype: str, cond: str | None,
                      source: str, is_primary: bool = False) -> None:

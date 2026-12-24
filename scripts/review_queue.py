@@ -128,11 +128,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "show":
-        target = None
-        for st in ("open", "resolved", "wontfix"):
-            target = next((i for i in queries.list_review_items(conn, status=st) if i["id"] == args.id), None)
-            if target:
-                break
+        # Look up by primary key — never scan a default page (queues larger
+        # than the list limit used to report a false "no review item").
+        target = queries.get_review_item(conn, args.id)
         if target is None:
             print(f"ERROR: no review item #{args.id}", file=sys.stderr)
             conn.close()
@@ -147,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         # a resolution made mid-sync could otherwise be lost — P1-01)
         conn.close()
         from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
+        from pipeline.core.manifest import stamp_db_hash
         from pipeline.core.schema import connect
 
         db = Path(os.environ.get("DIGIDEX_DB", str(DB_PATH)))
@@ -154,17 +153,22 @@ def main(argv: list[str] | None = None) -> int:
             with sync_lock(db_lock_path(db)):
                 conn = connect(db)
                 try:
-                    row = queries.resolve_review_item(conn, args.id, status=args.status, note=args.note)
-                except ValueError as exc:
-                    print(f"ERROR: {exc}", file=sys.stderr)
+                    try:
+                        row = queries.resolve_review_item(conn, args.id, status=args.status, note=args.note)
+                    except ValueError as exc:
+                        print(f"ERROR: {exc}", file=sys.stderr)
+                        return 1
+                    if row is None:
+                        print(f"ERROR: no open review item #{args.id}", file=sys.stderr)
+                        return 1
+                    print(f"#{row['id']} [{row['entity_type']}] -> {row['status']}  note={row['note']}")
+                finally:
                     conn.close()
-                    return 1
-                if row is None:
-                    print(f"ERROR: no open review item #{args.id}", file=sys.stderr)
-                    conn.close()
-                    return 1
-                print(f"#{row['id']} [{row['entity_type']}] -> {row['status']}  note={row['note']}")
-                conn.close()
+                # refresh manifest/report db sha for the mutated live DB
+                try:
+                    stamp_db_hash(db)
+                except (OSError, ValueError) as exc:
+                    print(f"warning: could not refresh manifest/report hashes: {exc}", file=sys.stderr)
         except SyncLockError:
             print("ERROR: a sync is in progress; retry after it finishes", file=sys.stderr)
             return 1

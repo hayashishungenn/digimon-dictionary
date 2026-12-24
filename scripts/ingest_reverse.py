@@ -118,7 +118,8 @@ GAMES = [
         "entities": {"path": "表/01_ReArise/Entity_DigimonMaster.csv", "id_col": "digimon_id",
                      "names": [("name_zh_tw", "zh_tw"), ("name_en", "en"), ("name_ko", "ko")]},
         "skills": {"path": "表/01_ReArise/Entity_SkillMaster.csv", "id_col": "skill_id",
-                   "name_cols": ["name_zh_tw", "name_en", "name_ko"], "desc_col": "description",
+                   "name_cols": ["name_zh_tw", "name_en", "name_ko"],
+                   "desc_cols": ["description"],
                    "links": "表/01_ReArise/Entity_DigimonSkillMaster.csv",
                    "link_digimon": "digimon_id", "link_skill": "skill_id"},
     },
@@ -263,7 +264,10 @@ def _read_skill_rows(path: Path, spec: dict):
             nm = next((str(row.get(c, "")).strip() for c in spec.get("name_cols", []) if str(row.get(c, "")).strip()), "")
             if not nm:
                 continue
-            desc = next((str(row.get(c, "")).strip() for c in spec.get("desc_cols", []) if str(row.get(c, "")).strip()), "")
+            # Use the description column(s) unless the config only gave the
+            # singular `desc_col` (legacy shape) — used to be silently dropped.
+            desc_cols = spec.get("desc_cols") or ([spec["desc_col"]] if spec.get("desc_col") else [])
+            desc = next((str(row.get(c, "")).strip() for c in desc_cols if str(row.get(c, "")).strip()), "")
             sid = row.get(spec["id_col"]) if spec.get("id_col") else None
             yield sid, nm, desc
 
@@ -274,7 +278,8 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
     started = _now()
     run_id = f"reverse-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}"
     reports_dir = reports_dir or REPORTS_DIR
-    reports_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        reports_dir.mkdir(parents=True, exist_ok=True)
     lookup = build_lookup(conn)
     canon_norm: dict[int, set[str]] = defaultdict(set)
     for r in conn.execute(
@@ -342,11 +347,12 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
         gs["unmatched_names"] = len(unmatched_rows)
 
         # ---- stats (one row per canonical digimon; variants preserved) --------
+        seen_stat_ids: set[int] = set()
         for cid, variants in canonical_to_variants.items():
             extras = {"source": source, "library_table": g["entities"]["path"],
                       "variants": [v["row"] for v in variants],
                       "local_ids": [v["local_id"] for v in variants]}
-            cur = conn.execute(
+            conn.execute(
                 """INSERT INTO game_digimon_stats (game_id, digimon_id, extras, source)
                    VALUES(?,?,?,?)
                    ON CONFLICT(game_id, digimon_id) DO UPDATE SET
@@ -356,12 +362,28 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
             row_id = conn.execute(
                 "SELECT id FROM game_digimon_stats WHERE game_id=? AND digimon_id=?", [game_id, cid]
             ).fetchone()["id"]
+            seen_stat_ids.add(row_id)
             gs["stats_rows"] += 1
             conn.execute(
                 """INSERT OR IGNORE INTO provenance
                    (entity_type, entity_id, field, source, source_url, retrieved_at, confidence, value_hash, run_id)
                    VALUES('game_digimon_stats', ?, 'extras', ?, ?, ?, 'medium', ?, ?)""",
                 [row_id, source, g["entities"]["path"], _now(), _sha16(extras), run_id],
+            )
+        # Re-running must replace the rows this source owns: drop stats rows
+        # (and their provenance) that are no longer produced by the source CSVs.
+        stale_stat_ids = [
+            r[0] for r in conn.execute(
+                "SELECT id FROM game_digimon_stats WHERE game_id=? AND source=?",
+                [game_id, source],
+            )
+            if r[0] not in seen_stat_ids
+        ]
+        for stale_id in stale_stat_ids:
+            conn.execute("DELETE FROM game_digimon_stats WHERE id=?", [stale_id])
+            conn.execute(
+                "DELETE FROM provenance WHERE entity_type='game_digimon_stats' AND entity_id=?",
+                [stale_id],
             )
 
         # ---- skills -----------------------------------------------------------
@@ -412,12 +434,13 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
         # ---- review queue + report for unmatched/ambiguous ----------------------
         if unmatched_rows:
             outp = reports_dir / f"reverse-unmatched-{short}.csv"
-            with open(outp, "w", encoding="utf-8", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=["local_id", "names", "status", "candidate_ids"])
-                w.writeheader()
-                for u in unmatched_rows:
-                    w.writerow({"local_id": u["local_id"], "names": " | ".join(u["names"]),
-                                "status": u["status"], "candidate_ids": " ".join(map(str, u.get("candidate_ids", [])))})
+            if not dry_run:
+                with open(outp, "w", encoding="utf-8", newline="") as f:
+                    w = csv.DictWriter(f, fieldnames=["local_id", "names", "status", "candidate_ids"])
+                    w.writeheader()
+                    for u in unmatched_rows:
+                        w.writerow({"local_id": u["local_id"], "names": " | ".join(u["names"]),
+                                    "status": u["status"], "candidate_ids": " ".join(map(str, u.get("candidate_ids", [])))})
             for u in unmatched_rows[:REVIEW_CAP_PER_GAME]:
                 detail = {"source": source, "game": short, "local_id": u["local_id"],
                           "names": u["names"], "status": u["status"],
@@ -462,6 +485,7 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
         gid_by_short = {}
         for r in conn.execute("SELECT id, short_name FROM game"):
             gid_by_short[r["short_name"]] = r["id"]
+        seen_owned_edges: dict[str, set[int]] = defaultdict(set)
 
         for row in csv.DictReader(open(edges_path, encoding="utf-8-sig")):
             label = row.get("game", "")
@@ -489,6 +513,7 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
             ).fetchone()
             if existing is not None:
                 if existing["source"] == source:
+                    seen_owned_edges[source].add(existing["id"])
                     gs["edges_skipped"] = gs.get("edges_skipped", 0) + 1
                     continue
                 # same relation already present from another source: record this
@@ -508,8 +533,9 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
                 [fid, tid, etype, json.dumps(cond, ensure_ascii=False), source, "medium"],
             )
             if cur.rowcount:
-                gs["edges_added"] = gs.get("edges_added", 0) + 1
+                gs["edges_added"] += 1
                 eid = cur.lastrowid
+                seen_owned_edges[source].add(eid)
                 conn.execute(
                     """INSERT OR IGNORE INTO provenance
                        (entity_type, entity_id, field, source, source_url, retrieved_at, confidence, value_hash, run_id)
@@ -518,6 +544,30 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
                 )
             else:
                 gs["edges_skipped"] = gs.get("edges_skipped", 0) + 1
+
+        # Replace semantics for re-runs: edges owned by a reverse source but no
+        # longer produced by the CSV are removed (with their provenance), and
+        # corroboration provenance pointing at vanished edges is pruned.
+        reverse_sources = [f"{SOURCE_PREFIX}:{short}" for short in sorted(set(EDGE_GAME_MAP.values()))]
+        for source in reverse_sources:
+            seen = seen_owned_edges.get(source, set())
+            stale_edge_ids = [
+                r[0] for r in conn.execute(
+                    "SELECT id FROM evolution_edge WHERE source=?", [source]
+                )
+                if r[0] not in seen
+            ]
+            for eid in stale_edge_ids:
+                conn.execute("DELETE FROM evolution_edge WHERE id=?", [eid])
+        # Prune orphan provenance only AFTER every source's stale edges are gone
+        # (a corroboration row from one game can point at another game's edge).
+        for source in reverse_sources:
+            conn.execute(
+                """DELETE FROM provenance
+                   WHERE source=? AND entity_type='evolution_edge'
+                     AND entity_id NOT IN (SELECT id FROM evolution_edge)""",
+                [source],
+            )
 
     if any(g.get("aliases_added", 0) for g in summary["games"].values()):
         from pipeline.merge.store import CanonicalStore
@@ -533,7 +583,8 @@ def ingest(conn: sqlite3.Connection, library: Path, *, dry_run: bool = False,
     summary["finished_at"] = _now()
 
     out = reports_dir / "reverse-ingest.json"
-    out.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    if not dry_run:
+        out.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     if dry_run:
         conn.rollback()
     else:
@@ -557,40 +608,53 @@ def main(argv: list[str] | None = None) -> int:
     if not db.exists():
         print(f"database not found: {db} (run sync_data first)", file=sys.stderr)
         return 2
-    conn = connect(db)
     reports_dir = Path(args.reports_dir) if args.reports_dir else (db.parent / "reports")
-    try:
-        has = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='digimon'"
-        ).fetchone()
-        if not has:
-            print(f"{db} has no digimon table (run sync_data first)", file=sys.stderr)
-            return 2
-        n = conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]
-        if not n:
-            print(f"{db} has an empty digimon table (run sync_data first)", file=sys.stderr)
-            return 2
-        summary = ingest(conn, lib, dry_run=args.dry_run, reports_dir=reports_dir)
-    finally:
-        conn.close()
-    if not args.dry_run:
-        # The reverse ingest mutates a PUBLISHED database outside sync_data's
-        # publish gate. Re-validate the mutated DB and refresh the publish
-        # manifest hashes (db + report) so diagnose / self_check --gate publish
-        # keep describing the actual live snapshot instead of the pre-ingest one.
-        try:
-            from pipeline.core.manifest import stamp_db_hash
-            from pipeline.validation.validator import run_and_write
 
-            run_and_write(db, reports_dir=reports_dir)
-            stamp_db_hash(db)
-        except (OSError, ValueError) as exc:
-            print(f"error: reverse ingest committed but quality report/manifest refresh "
-                  f"failed: {exc}", file=sys.stderr)
-            return 1
-    tot = summary.get("totals", {})
-    print(json.dumps({"totals": tot, "dry_run": args.dry_run}, ensure_ascii=False))
-    return 0
+    def _work() -> int:
+        conn = connect(db)
+        try:
+            has = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='digimon'"
+            ).fetchone()
+            if not has:
+                print(f"{db} has no digimon table (run sync_data first)", file=sys.stderr)
+                return 2
+            n = conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0]
+            if not n:
+                print(f"{db} has an empty digimon table (run sync_data first)", file=sys.stderr)
+                return 2
+            summary = ingest(conn, lib, dry_run=args.dry_run, reports_dir=reports_dir)
+        finally:
+            conn.close()
+        if not args.dry_run:
+            # The reverse ingest mutates a PUBLISHED database outside sync_data's
+            # publish gate. Re-validate the mutated DB and refresh the publish
+            # manifest hashes (db + report) so diagnose / self_check --gate publish
+            # keep describing the actual live snapshot instead of the pre-ingest one.
+            try:
+                from pipeline.core.manifest import stamp_db_hash
+                from pipeline.validation.validator import run_and_write
+
+                run_and_write(db, reports_dir=reports_dir)
+                stamp_db_hash(db)
+            except (OSError, ValueError) as exc:
+                print(f"error: reverse ingest committed but quality report/manifest refresh "
+                      f"failed: {exc}", file=sys.stderr)
+                return 1
+        tot = summary.get("totals", {})
+        print(json.dumps({"totals": tot, "dry_run": args.dry_run}, ensure_ascii=False))
+        return 0
+
+    if args.dry_run:
+        return _work()
+    from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
+
+    try:
+        with sync_lock(db_lock_path(db)):
+            return _work()
+    except SyncLockError as exc:
+        print(f"error: another sync/restore holds the database lock: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

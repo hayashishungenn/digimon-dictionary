@@ -334,3 +334,55 @@ def test_unlocatable_absolute_becomes_failed(tmp_path):
     row = _image_rows(db)[0]
     assert row["local_path"] is None and row["download_status"] == "failed"
     assert "unlocatable" in (row["failure_reason"] or "")
+
+# ---------------------------------------------------------------------------
+# Helium P0/P1: --dry-run is read-only; shared legacy files are mapped once.
+# ---------------------------------------------------------------------------
+def test_dry_run_writes_nothing_and_keeps_old_schema(tmp_path):
+    import hashlib
+
+    db = tmp_path / "digidex.sqlite"
+    cache_root = tmp_path / "images"
+    legacy = LEGACY_ROOT + r"\old.png"
+    _make_db(db, cache_root, [{"digimon_id": 1, "remote_url": "https://x/a.png",
+                               "local_path": legacy}],
+             main_files={"old.png": _real_png()})
+    # emulate an older schema version: dry-run must NOT migrate it
+    conn = _sqlite(db)
+    conn.execute("PRAGMA user_version = 7")
+    conn.commit()
+    conn.close()
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    rc = migrate._run(db, dry_run=True, backup_dir=tmp_path / "backups")
+    assert rc == 0
+    after = hashlib.sha256(db.read_bytes()).hexdigest()
+    assert after == before
+    conn = _sqlite(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    conn.close()
+    assert not (tmp_path / "backups").exists()
+    assert not (tmp_path / ".sync.lock").exists()
+    assert cache_root.is_dir() and (cache_root / "old.png").exists()
+
+
+def test_shared_legacy_file_maps_both_rows_to_the_renamed_file(tmp_path):
+    db = tmp_path / "digidex.sqlite"
+    cache_root = tmp_path / "images"
+    legacy = LEGACY_ROOT + r"\shared.png"
+    url1, url2 = "https://digi-api.com/a.png", "https://digi-api.com/b.png"
+    _make_db(db, cache_root, [
+        {"digimon_id": 1, "remote_url": url1, "local_path": legacy},
+        {"digimon_id": 2, "remote_url": url2, "local_path": legacy},
+    ], main_files={"shared.png": _real_png()})
+
+    rc = migrate._run(db, dry_run=False, backup_dir=tmp_path / "backups" / "b")
+    assert rc == 0
+    rows = [r for r in _image_rows(db) if r["image_type"] == "main_image"]
+    assert len(rows) == 2
+    expected = main_rel(1, url1)
+    for r in rows:
+        assert r["download_status"] == "downloaded", r["failure_reason"]
+        assert r["local_path"] == expected
+    assert (cache_root / expected).is_file()
+    assert not (cache_root / "shared.png").exists()  # renamed once
