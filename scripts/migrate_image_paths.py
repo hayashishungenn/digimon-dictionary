@@ -290,9 +290,18 @@ def _run_locked_migration(db_path: Path, *, backup_dir: Path | None = None) -> i
 
     cache_root = image_cache_root(db_path)
     created_backup: Path | None = None
+    # --backup-dir is a root directory; each migration creates its own unique
+    # backup subdirectory (never overwrite an existing backup target).
+    backup_out: Path | None = None
+    if backup_dir is not None:
+        import secrets
+        from datetime import UTC, datetime
+
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        backup_out = backup_dir / f"backup-{stamp}-{secrets.token_hex(2)}"
     try:
         created_backup = create_backup(db_path=db_path, with_images=True,
-                                       images_dir=cache_root, out_dir=backup_dir, lock=False)
+                                       images_dir=cache_root, out_dir=backup_out, lock=False)
         print(f"backed up to: {created_backup}")
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: backup failed — not migrating: {exc}", file=sys.stderr)

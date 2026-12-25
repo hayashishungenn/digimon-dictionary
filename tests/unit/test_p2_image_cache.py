@@ -408,3 +408,25 @@ def test_repeated_download_and_thumbnail_sync_is_idempotent(tmp_path):
         assert row["sha256"] == dl.sha256_of(png)
     finally:
         conn.close()
+
+
+def test_cumulative_frame_pixel_limit_512_and_768_boundary(monkeypatch):
+    frames = [Image.new("RGB", (16, 16), (i * 60, 0, 0)) for i in range(3)]
+    buf = io.BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=10, loop=0)
+    gif = buf.getvalue()
+    single = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(single, format="GIF")
+    monkeypatch.setattr(dl, "MAX_TOTAL_FRAME_PIXELS", 512)
+    assert dl._image_dimensions(single.getvalue()) == (16, 16)  # 256 <= 512
+    assert dl._image_dimensions(gif) is None  # 768 > 512
+    monkeypatch.setattr(dl, "MAX_TOTAL_FRAME_PIXELS", 768)
+    assert dl._image_dimensions(gif) == (16, 16)  # exact 768 boundary accepted
+
+
+def test_header_readable_but_load_fails_truncated_png_rejected():
+    full = _encode("PNG", (128, 128))
+    # keep IHDR + partial IDAT: header parses but full load must fail
+    cut = full[: len(full) // 2]
+    assert cut[:8] == b"\x89PNG\r\n\x1a\n"
+    assert dl._image_dimensions(cut) is None

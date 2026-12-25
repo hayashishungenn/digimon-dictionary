@@ -168,3 +168,71 @@ def test_copy_to_fresh_dir_serves(tmp_path, monkeypatch):
         t = c.get("/api/images/agumon/thumbnail")
         assert t.status_code == 200
         assert t.headers["content-type"].startswith("image/")
+
+@pytest.mark.parametrize("local_path", [
+    "../secret.png", "..\\secret.png", "sub/../../secret.png",
+    "..\\..\\secret.png", "C:\\Windows\\win.ini", "c:/windows/win.ini",
+    "\\\\server\\share\\secret.png", "/etc/passwd", "file:///etc/passwd",
+])
+def test_image_endpoint_rejects_traversal_and_absolute_paths(tmp_path, monkeypatch, local_path):
+    from tests.conftest import build_fixture_db
+
+    db = tmp_path / "digidex.sqlite"
+    conn = build_fixture_db(db)
+    did = _agumon_id(db)
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(_png(32, 32))
+    conn.execute("DELETE FROM digimon_image WHERE digimon_id=?", [did])
+    conn.execute(
+        """INSERT INTO digimon_image(digimon_id, image_type, remote_url, local_path,
+           download_status, content_type) VALUES(?,?,?,?,?,?)""",
+        [did, "main_image", None, local_path, "downloaded", "image/png"],
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("DIGIDEX_DB", str(db))
+    with _client() as c:
+        r = c.get("/api/images/agumon/main_image")
+        assert r.status_code == 404
+        body = r.content
+        assert b"secret" not in body.lower() or b"not available" in body.lower()
+        for raw in ("C:\\Windows\\win.ini", "c:/windows/win.ini", "\\\\server\\share", "/etc/passwd"):
+            assert raw.encode() not in body
+            assert raw.encode("utf-8") not in body
+
+
+def test_migration_output_portable_after_renaming_original_db_and_cache(tmp_path, monkeypatch):
+    legacy_db = tmp_path / "legacy.sqlite"
+    legacy_cache = tmp_path / "images"
+    (legacy_cache / "thumbs").mkdir(parents=True)
+    png_bytes = _png(48, 36)
+    (legacy_cache / "digi_00001_Agumon.png").write_bytes(png_bytes)
+    (legacy_cache / "thumbs" / "digi_00001.png").write_bytes(_png(16, 16))
+    conn = sqlite3.connect(legacy_db)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = DELETE")
+    create_schema(conn)
+    conn.execute("INSERT INTO digimon(id, canonical_slug) VALUES(1, 'agumon')")
+    conn.execute(
+        """INSERT INTO digimon_image(digimon_id, image_type, remote_url, local_path, download_status)
+           VALUES(1, 'main_image', 'https://x/a.png', ?, 'downloaded')""",
+        [rf"{LEGACY}\digi_00001_Agumon.png"],
+    )
+    conn.commit()
+    conn.close()
+    assert migrate.main(["--db", str(legacy_db), "--backup-dir", str(tmp_path / "bk")]) == 0
+    # rename originals away: the migrated copy must be self-contained/portable
+    legacy_db.rename(tmp_path / "legacy.sqlite.moved")
+    legacy_cache.rename(tmp_path / "images.moved")
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    shutil.copy2(tmp_path / "legacy.sqlite.moved", fresh / "digidex.sqlite")
+    shutil.copytree(tmp_path / "images.moved", fresh / "images")
+    monkeypatch.setenv("DIGIDEX_DB", str(fresh / "digidex.sqlite"))
+    monkeypatch.setenv("DIGIDEX_IMAGES_DIR", str(fresh / "images"))
+    with _client() as c:
+        r = c.get("/api/images/agumon/main_image")
+        assert r.status_code == 200
+        assert r.content == png_bytes
+        t = c.get("/api/images/agumon/thumbnail")
+        assert t.status_code == 200

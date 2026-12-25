@@ -141,7 +141,8 @@ def _sha256(path: Path) -> str | None:
 
 
 def _count_existing(db_path: Path) -> int:
-    """Digimon count in the live DB (0 if it does not exist / is unreadable)."""
+    """Digimon count in the live DB; an existing but unreadable formal DB raises
+    (never silently treated as 0 and overwritten by a new candidate)."""
     if not db_path.exists():
         return 0
     try:
@@ -150,8 +151,11 @@ def _count_existing(db_path: Path) -> int:
             return int(conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0])
         finally:
             conn.close()
-    except sqlite3.Error:
-        return 0
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"existing database {db_path} cannot be opened/read ({exc}); refusing to "
+            "continue with a candidate that could overwrite it"
+        ) from exc
 
 
 def _clear_http_cache(cache_dir: Path, parent: Path) -> bool:
@@ -188,17 +192,11 @@ def _fetch_sources(sources: list[str], fetcher: Fetcher, force: bool,
                    ) -> tuple[dict[str, list], dict[str, Exception], dict[str, dict]]:
     """Fetch each requested source.
 
-    Returns ``(records_by_source, failures, source_stats)``. ``source_stats``
-    holds per-source started_at / payload_hash / raw_completeness / parsed /
-    failed so a ``source_sync`` row can be written. Any exception (including a
-    source that now returns empty after previously yielding data, or an adapter
-    reporting an incomplete fetch — P1-02) is a hard failure: the caller must
-    abort without publishing.
+    Returns ``(records_by_source, failures, source_stats)`` with the two source
+    maps mutually exclusive. Raw offline-rebuild inputs are only persisted when
+    ALL requested sources succeeded (a partial failure must not overwrite the
+    previous complete batch).
     """
-    # Sources that must never silently lose data once they have yielded records:
-    # a source returning empty after a populated history is a regression (P1-02).
-    # A first-sync "everything empty" case is separately refused by the
-    # empty-database publish gate in _run_locked.
     records_by_source: dict[str, list] = {}
     failures: dict[str, Exception] = {}
     source_stats: dict[str, dict] = {}
@@ -211,41 +209,63 @@ def _fetch_sources(sources: list[str], fetcher: Fetcher, force: bool,
             adapter = loader(name)
             records = adapter.fetch(fetcher, force=force)
             report = getattr(adapter, "fetch_report", None) or {}
-            complete = bool(report.get("raw_completeness", True))
+            raw_completeness = report.get("raw_completeness")
             expected = report.get("expected_count")
+            complete = bool(raw_completeness) if raw_completeness is not None else True
             prev = state.previous_records(name)
             if not records and prev > 0:
                 raise RuntimeError(
                     f"source {name} returned empty but previously had {prev} records "
                     f"(possible site change / failed pagination)"
                 )
+            if raw_completeness is None and expected is not None:
+                try:
+                    exp_int = int(expected)
+                except (TypeError, ValueError):
+                    exp_int = -1
+                if exp_int != len(records):
+                    raise RuntimeError(
+                        f"source {name} raw_completeness missing and parsed "
+                        f"{len(records)} != expected {expected}; refusing to publish"
+                    )
             if not complete:
                 raise RuntimeError(
                     f"source {name} fetch was incomplete (parsed {len(records)}, "
                     f"expected {expected or '?'}); refusing to publish"
                 )
+            digest = _records_hash(records)  # may raise before recording success
             records_by_source[name] = records
-            if persist_raw:
-                try:
-                    from pipeline.sources.base import save_records
-
-                    save_records(name, records)
-                except OSError as exc:  # raw retention must not kill the sync
-                    logger.warning("could not persist raw records for %s: %s", name, exc)
             source_stats[name] = {
                 "started_at": started,
-                "payload_hash": _records_hash(records),
+                "payload_hash": digest,
                 "raw_completeness": 1 if complete else 0,
                 "parsed": len(records),
                 "failed": 0,
                 "expected_count": expected,
             }
-            logger.info("%s: %d records (hash %s)", name, len(records), source_stats[name]["payload_hash"])
+            logger.info("%s: %d records (hash %s)", name, len(records), digest)
         except Exception as exc:  # noqa: BLE001
+            # keep maps mutually exclusive even if a failure occurs after fetch
+            records_by_source.pop(name, None)
             failures[name] = exc
             source_stats[name] = {"started_at": started, "raw_completeness": False,
                                   "parsed": 0, "failed": 1}
             logger.error("source %s failed: %s", name, exc)
+
+    if persist_raw:
+        if failures:
+            logger.warning(
+                "raw records not updated because source(s) failed: %s "
+                "(previous complete offline batch preserved)", sorted(failures)
+            )
+        else:
+            from pipeline.sources.base import save_records
+
+            for name, records in records_by_source.items():
+                try:
+                    save_records(name, records)
+                except OSError as exc:  # raw retention must not kill the sync
+                    logger.warning("could not persist raw records for %s: %s", name, exc)
     return records_by_source, failures, source_stats
 
 
@@ -306,6 +326,8 @@ def _write_source_sync(conn: sqlite3.Connection, run_id: str,
          snapshot_date or _now()[:10]],
     )
     for name, records in records_by_source.items():
+        if name in failures:
+            continue  # write each source's failure status exactly once
         st = source_stats.get(name, {})
         digest = st.get("payload_hash") or _records_hash(records)
         conn.execute(
@@ -457,9 +479,16 @@ def _preserve_review_history(db_path: Path, conn: sqlite3.Connection) -> None:
         return
     try:
         old = connect_readonly(db_path)
-    except sqlite3.Error:
-        return
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"cannot open existing database {db_path} to preserve review history: {exc}"
+        ) from exc
     try:
+        old_tables = {r[0] for r in old.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        if "manual_review_queue" not in old_tables:
+            return
         old_cols = {r[1] for r in old.execute("PRAGMA table_info(manual_review_queue)")}
         cols = ["entity_type", "entity_id", "reason", "detail", "status", "resolved_at"]
         if "note" in old_cols:
@@ -519,8 +548,10 @@ def _preserve_sync_history(db_path: Path, conn: sqlite3.Connection) -> None:
         return
     try:
         old = connect_readonly(db_path)
-    except sqlite3.Error:
-        return
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"cannot open existing database {db_path} to preserve sync history: {exc}"
+        ) from exc
     try:
         old_tables = {
             r[0] for r in old.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -659,9 +690,6 @@ def _publish(candidate: Path, target: Path) -> tuple[str, str]:
         raise RuntimeError(f"cannot hash candidate database: {candidate}")
     fingerprint = _quiesce_target_for_replace(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    # Final same-object check immediately before the atomic swap: catch a
-    # concurrent swap/modification of the target or candidate in the window
-    # between quiescence and replace.
     current = _target_fingerprint(target) or {"absent": True}
     if current != fingerprint:
         raise RuntimeError(
@@ -669,19 +697,62 @@ def _publish(candidate: Path, target: Path) -> tuple[str, str]:
             "refusing to publish"
         )
     try:
+        candidate_stat = candidate.stat()
         candidate_now = _sha256(candidate)
-        if candidate_now != candidate_sha or candidate.stat().st_size != candidate_size:
+        if candidate_now != candidate_sha or candidate_stat.st_size != candidate_size:
             raise RuntimeError("candidate database changed before atomic replace; refusing")
+        # Final self-contained/object checks immediately before os.replace:
+        # candidate WAL/SHM/journal or a concurrent target change must abort.
+        if any(p.exists() for p in _target_sidecars(candidate).values()):
+            raise RuntimeError(
+                "candidate acquired WAL/SHM/journal before atomic replace; refusing to publish"
+            )
+        if any(p.exists() for p in _target_sidecars(target).values()):
+            raise RuntimeError(
+                "target acquired WAL/SHM/journal before atomic replace; refusing to publish"
+            )
+        if fingerprint.get("absent"):
+            if target.exists() or target.is_symlink():
+                raise RuntimeError(
+                    "target database appeared between quiescence check and atomic replace; "
+                    "refusing to publish"
+                )
+        else:
+            try:
+                target_st = target.stat()
+            except OSError as exc:
+                raise RuntimeError(f"target disappeared before atomic replace: {exc}") from exc
+            if target_st.st_ino != fingerprint.get("ino") \
+                    or getattr(target_st, "st_dev", None) != fingerprint.get("dev") \
+                    or target_st.st_size != fingerprint.get("size") \
+                    or target_st.st_mtime_ns != fingerprint.get("mtime_ns"):
+                raise RuntimeError(
+                    "target database changed between quiescence check and atomic replace; "
+                    "refusing to publish"
+                )
+        after_hash_stat = candidate.stat()
+        if (after_hash_stat.st_size != candidate_stat.st_size
+                or after_hash_stat.st_mtime_ns != candidate_stat.st_mtime_ns
+                or any(p.exists() for p in _target_sidecars(candidate).values())):
+            raise RuntimeError(
+                "candidate database changed while verifying before atomic replace; refusing"
+            )
     except OSError as exc:
         raise RuntimeError(f"candidate database unreadable before replace: {exc}") from exc
     os.replace(candidate, target)
-    # main file moved; drop only the candidate's leftover sidecars (ours)
-    cleanup_db_files(candidate)
+    # main file moved; drop only the candidate's leftover sidecars (ours).
+    # Cleanup failure is reported independently and never turns a successful
+    # atomic publish into a false "DB unchanged" failure.
+    try:
+        cleanup_db_files(candidate)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "published target %s but candidate cleanup failed (%s); leftover "
+            "candidate files may remain for manual cleanup", target, exc,
+        )
     try:
         actual_sha = _sha256(target) or ""
     except OSError as exc:
-        # Never raise here: the target WAS replaced. Callers set db_published
-        # and report the mismatch truthfully instead of claiming DB unchanged.
         logger.error("published target %s could not be re-read: %s", target, exc)
         actual_sha = ""
     logger.info("published %s (atomic replace)", target)
@@ -706,13 +777,32 @@ def _update_state(state: SyncState, records_by_source: dict[str, list],
 
 
 def _write_validation_report(db_path: Path, reports_dir: Path | None, skip: bool) -> dict | None:
-    """Run validation on `db_path`, writing reports; return the report or None."""
+    """Run validation on `db_path`, writing reports; return the report or None.
+
+    Missing/corrupt authoritative JSON after validation is a ReportPublishError
+    so the caller never publishes without valid quality evidence.
+    """
     if skip:
         logger.info("validation skipped (--skip-validation)")
         return None
     from pipeline.validation.validator import run_and_write
 
-    report = run_and_write(db_path, reports_dir=reports_dir)
+    try:
+        report = run_and_write(db_path, reports_dir=reports_dir)
+    except OSError as exc:
+        raise ReportPublishError(f"quality report could not be written: {exc}") from exc
+    if not isinstance(report, dict) or not isinstance(report.get("issue_counts"), dict):
+        raise ReportPublishError("validator returned an invalid report object")
+    if reports_dir is not None:
+        json_path = Path(reports_dir) / "data-quality.json"
+        try:
+            data = json.loads(json_path.read_text("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReportPublishError(
+                f"staged authoritative report missing or corrupt at {json_path}: {exc}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ReportPublishError(f"staged authoritative report is not an object: {json_path}")
     ic = report["issue_counts"]
     logger.info(
         "validation: %d errors, %d warnings, %d info",
@@ -729,43 +819,67 @@ class ReportPublishError(Exception):
 
 
 def _publish_reports(staging: Path, reports_dir: Path, db_sha256: str | None) -> bool:
-    """Move the staged quality report into place only AFTER a successful publish
-    (P2-01): on a failed validation/publish the staged report is never promoted,
-    so data/reports/ always describes the live DB, never a rejected candidate.
+    """Promote staged quality reports after publish with strict evidence checks.
 
-    The staged report was generated from the CANDIDATE before its WAL checkpoint,
-    so its db_sha256 is re-stamped with the authoritative post-publish DB sha.
-
-    Returns True when the report was fully promoted (staging removed); False when
-    the Markdown report could not be promoted (the JSON is authoritative, so the
-    caller continues; the staged MD is retained for the next real rebuild). Raises
-    ReportPublishError when the authoritative JSON could not be promoted — the
-    caller must abort and preserve the staging dir (P1-2).
+    Missing/corrupt staging or authoritative JSON raises ReportPublishError and
+    preserves old reports + staging. Markdown promotion remains nonfatal (JSON
+    is authoritative); its staged copy is retained for recovery.
     """
-    if not staging.exists():
-        return True
-    reports_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(staging)
+    reports_dir = Path(reports_dir)
+    if not staging.is_dir():
+        raise ReportPublishError(
+            f"staged reports directory missing at {staging}; old reports preserved"
+        )
+    staged_json = staging / "data-quality.json"
+    if not staged_json.is_file():
+        raise ReportPublishError(
+            f"authoritative staged report data-quality.json missing at {staged_json}; "
+            "old reports preserved"
+        )
+    try:
+        data = json.loads(staged_json.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReportPublishError(
+            f"staged authoritative report is corrupt at {staged_json}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ReportPublishError(
+            f"staged authoritative report is not a JSON object at {staged_json}"
+        )
+    if db_sha256:
+        data["db_sha256"] = db_sha256
+        rewritten = staged_json.with_name(staged_json.name + ".tmp")
+        try:
+            rewritten.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False), "utf-8"
+            )
+            os.replace(rewritten, staged_json)
+        except OSError as exc:
+            raise ReportPublishError(
+                f"staged authoritative report could not be re-stamped: {exc} "
+                f"(staged reports retained at {staging})"
+            ) from exc
+        finally:
+            if rewritten.exists():
+                try:
+                    rewritten.unlink()
+                except OSError:
+                    pass
+    try:
+        reports_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ReportPublishError(
+            f"reports directory could not be prepared at {reports_dir}: {exc}"
+        ) from exc
     for name in ("data-quality.json", "data-quality.md"):
         staged = staging / name
         if not staged.exists():
-            continue
-        if name.endswith(".json") and db_sha256:
-            import json as _json
-
-            data = _json.loads(staged.read_text("utf-8"))
-            data["db_sha256"] = db_sha256
-            rewritten = staged.with_name(staged.name + ".tmp")
-            try:
-                rewritten.write_text(
-                    _json.dumps(data, indent=2, ensure_ascii=False), "utf-8"
+            if name == "data-quality.json":
+                raise ReportPublishError(
+                    f"authoritative staged report missing at {staged}; old reports preserved"
                 )
-                os.replace(rewritten, staged)
-            finally:
-                if rewritten.exists():
-                    try:
-                        rewritten.unlink()
-                    except OSError:
-                        pass
+            continue
         target = reports_dir / name
         try:
             os.replace(staged, target)
@@ -785,18 +899,31 @@ def _publish_reports(staging: Path, reports_dir: Path, db_sha256: str | None) ->
 
 
 def _restamp_report_db_sha(report_path: Path, db_sha256: str | None) -> None:
-    """Re-stamp the promoted quality report's db_sha256 after the image stage
-    modified the live DB (P1-1), writing atomically so the file is never observed
-    half-written. No-op when the report or the new sha is unavailable."""
-    if not report_path.exists() or not db_sha256:
-        return
-    import json as _json
+    """Re-stamp the promoted report's db_sha256 after the image stage.
 
-    data = _json.loads(report_path.read_text("utf-8"))
+    Missing/corrupt report or write failure raises (caller marks the image stage
+    failed and invalidates stale hashes).
+    """
+    if not db_sha256:
+        raise ValueError("cannot re-stamp report without a database sha256")
+    if not report_path.exists():
+        raise OSError(f"authoritative quality report is missing: {report_path}")
+    data = json.loads(report_path.read_text("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"authoritative quality report is not a JSON object: {report_path}")
     data["db_sha256"] = db_sha256
-    tmp = report_path.with_name(report_path.name + ".tmp")
-    tmp.write_text(_json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
-    os.replace(tmp, report_path)
+    tmp = report_path.with_name(
+        f".{report_path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
+        os.replace(tmp, report_path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def run(argv: list[str] | None = None, *, loader=None, reports_dir: Path | None = None) -> int:
@@ -879,6 +1006,13 @@ def _backfill_manifest(db_path: Path, state: SyncState, reports_dir: Path,
     ok, reason = _report_matches_db(report_path, db_sha)
     if not ok:
         logger.error("cannot backfill publish manifest: %s", reason)
+        return False
+    latest_run = _db_latest_run_info(db_path)
+    if latest_run is not None and latest_run.get("run_id") != run_id:
+        logger.error(
+            "cannot backfill publish manifest: database latest run_id=%s does not "
+            "match state run_id=%s", latest_run.get("run_id"), run_id,
+        )
         return False
     snap_date = state_sync.get("snapshot_date")
     schema_version = None
@@ -965,6 +1099,7 @@ def _db_latest_run_info(db_path: Path) -> dict | None:
             return None
         row = conn.execute(
             "SELECT run_id, status, sources, snapshot_date FROM sync_run "
+            "WHERE status IN ('ok', 'partial') "
             "ORDER BY (started_at IS NULL), started_at DESC, run_id DESC LIMIT 1"
         ).fetchone()
         if row is None:
@@ -1003,10 +1138,12 @@ def _report_matches_db(report_path: Path, db_sha: str | None) -> tuple[bool, str
 
 def _verify_recovery_evidence(db_path: Path, state: SyncState,
                               reports_dir: Path) -> bool:
-    """Verify report/state/manifest/DB all describe the same run + content hash."""
+    """Verify report/state/manifest/DB all describe the same run, sources,
+    snapshot date and content hash."""
     sync_data = state.get("sync_data") or {}
     run_id = sync_data.get("run_id")
     state_sources = sorted(sync_data.get("sources") or [])
+    state_snapshot = sync_data.get("snapshot_date")
     if not run_id:
         logger.error("recovery evidence: state has no run_id; refusing")
         return False
@@ -1022,6 +1159,16 @@ def _verify_recovery_evidence(db_path: Path, state: SyncState,
             "recovery evidence: database latest run %s (status=%s, sources=%s) does not "
             "describe the reconciled state (sources=%s)",
             run_id, latest["status"], latest["sources"], state_sources,
+        )
+        return False
+    db_snapshot = latest.get("snapshot_date")
+    if not isinstance(db_snapshot, str) or not db_snapshot:
+        logger.error("recovery evidence: database latest run has no snapshot_date; refusing")
+        return False
+    if state_snapshot != db_snapshot:
+        logger.error(
+            "recovery evidence: state snapshot_date=%r does not match database run %r",
+            state_snapshot, db_snapshot,
         )
         return False
     db_sha = _sha256(db_path)
@@ -1050,6 +1197,22 @@ def _verify_recovery_evidence(db_path: Path, state: SyncState,
             logger.error(
                 "recovery evidence: publish manifest for run %s is not committed; refusing",
                 run_id,
+            )
+            return False
+        manifest_sources = manifest.get("sources")
+        if not isinstance(manifest_sources, list) or sorted(
+            str(x) for x in manifest_sources
+        ) != state_sources:
+            logger.error(
+                "recovery evidence: publish manifest sources %r do not match "
+                "DB/state sources %r; refusing", manifest_sources, state_sources,
+            )
+            return False
+        if manifest.get("snapshot_date") != db_snapshot:
+            logger.error(
+                "recovery evidence: publish manifest snapshot_date=%r does not match "
+                "DB/state snapshot_date=%r; refusing",
+                manifest.get("snapshot_date"), db_snapshot,
             )
             return False
         recorded = manifest.get("report_sha256")
@@ -1171,8 +1334,20 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
         )
         return 1
     report_path = reports_dir / "data-quality.json"
+    if "report_sha256" not in manifest:
+        logger.error(
+            "publish manifest is missing report_sha256 evidence; refusing recovery "
+            "(state and manifest unchanged)"
+        )
+        return 1
     recorded_report_sha = manifest.get("report_sha256")
-    if recorded_report_sha:
+    if recorded_report_sha is not None:
+        if not isinstance(recorded_report_sha, str) or not recorded_report_sha:
+            logger.error(
+                "publish manifest report_sha256 must be a non-empty digest or null; "
+                "refusing recovery (state and manifest unchanged)"
+            )
+            return 1
         report_sha = _sha256(report_path)
         if report_sha is None or recorded_report_sha != report_sha:
             logger.error(
@@ -1188,7 +1363,7 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
                 reason,
             )
             return 1
-    if not state.reconcile_from_db(db_path):
+    if not state.reconcile_from_db(db_path, allow_draft=True):
         logger.error(
             "recovery: reconcile_from_db(%s) failed for run %s; state and "
             "manifest unchanged", db_path, expected_run,
@@ -1215,7 +1390,7 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
     recovered_manifest = dict(manifest)
     recovered_manifest["state_committed"] = True
     recovered_manifest["is_incremental_baseline"] = True
-    if not recorded_report_sha:
+    if recorded_report_sha is None:
         # Draft manifest written when quality-report promotion failed after the
         # DB publish: regenerate the report from the (already validated and
         # published) database, then record its fingerprint.
@@ -1267,7 +1442,11 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                 run_id: str, persist_raw: bool, started_at: str) -> int:
     # --- guard: running a source subset that EXCLUDES a previously-ingested
     # source would wipe that source's derived rows from the published DB.
-    existing = _count_existing(db_path)
+    try:
+        existing = _count_existing(db_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("cannot read existing database; refusing to sync: %s", exc)
+        return 1
     # P-1a: a draft publish manifest (state_committed=false) is the durable
     # split record. Honour it BEFORE the source-set guard, fetch and incremental
     # no-op comparison: a failed state.save() leaves the PREVIOUS
@@ -1287,7 +1466,7 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         latest_db = _db_latest_run_info(db_path)
         state_run = sync_meta.get("run_id")
         needs_reconcile = (not known_sources) or (
-            latest_db is not None and bool(state_run) and latest_db["run_id"] != state_run
+            latest_db is not None and latest_db["run_id"] != state_run
         )
         if needs_reconcile:
             if not state.reconcile_from_db(db_path):
@@ -1403,11 +1582,15 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         # source fetch was complete and the full payload hash matches.
         partial = bool(existing > 0 and dropped)
         if existing > 0 and not partial and not args.force:
-            all_unchanged = True
-            for name, records in records_by_source.items():
-                if state.get(name).get("content_hash") != _records_hash(records):
-                    all_unchanged = False
-                    break
+            all_unchanged = (
+                set(sources).issubset(set(records_by_source))
+                and not added
+            )
+            if all_unchanged:
+                for name, records in records_by_source.items():
+                    if state.get(name).get("content_hash") != _records_hash(records):
+                        all_unchanged = False
+                        break
             if all_unchanged:
                 skip_noop = False
                 if args.images:
@@ -1455,10 +1638,16 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         # unvalidated candidate pass the publish gate, so the candidate is kept
         # for inspection but the live DB is left untouched and we exit non-zero.
         if args.skip_validation:
-            checkpoint_and_close(conn)
+            checkpoint_ok = checkpoint_and_close(conn)
             conn = None
-            cleanup_sidecars(candidate)
             keep_candidate = True
+            if not checkpoint_ok:
+                logger.error(
+                    "WAL checkpoint failed during --skip-validation; candidate NOT "
+                    "published and WAL retained for inspection (live DB unchanged)"
+                )
+                return 1
+            cleanup_sidecars(candidate)
             logger.error(
                 "validation skipped (--skip-validation): candidate built at %s "
                 "for inspection but NOT published — an unvalidated database must "
@@ -1467,7 +1656,15 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
             )
             return 1
 
-        report = _write_validation_report(candidate, staging_reports, skip=False)
+        try:
+            report = _write_validation_report(candidate, staging_reports, skip=False)
+        except ReportPublishError as exc:
+            keep_staging = True
+            logger.error(
+                "validation report evidence failed: %s; candidate NOT published "
+                "(live DB unchanged)", exc,
+            )
+            return 1
         if report["issue_counts"]["error"]:
             logger.error(
                 "validation: %d errors; candidate NOT published (live DB unchanged)",
@@ -1483,10 +1680,16 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         # Partial (source-subset) run: build + report but do NOT publish by
         # default. Publishing a partial snapshot requires an explicit override.
         if partial and not args.publish_partial:
-            checkpoint_and_close(conn)
+            checkpoint_ok = checkpoint_and_close(conn)
             conn = None
-            cleanup_sidecars(candidate)
             keep_candidate = True
+            if not checkpoint_ok:
+                logger.error(
+                    "WAL checkpoint failed for partial candidate; NOT published and "
+                    "WAL retained for inspection (live DB unchanged)"
+                )
+                return 1
+            cleanup_sidecars(candidate)
             logger.info(
                 "partial candidate built at %s; NOT published. "
                 "Re-run with --publish-partial to publish a partial snapshot.",
@@ -1648,19 +1851,23 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         if args.images:
             from scripts.download_images import backfill_metadata, download_all, ensure_thumbnails
 
-            done, refused, failed = download_all(db_path)
-            conn = connect(db_path)
+            image_stage_error: Exception | None = None
+            done = refused = failed = 0
+            derived = thumb_failed = 0
             try:
-                backfill_metadata(conn)
-                derived, thumb_failed = ensure_thumbnails(conn, force=args.force)
-            finally:
-                conn.close()
+                done, refused, failed = download_all(db_path)
+                conn = connect(db_path)
+                try:
+                    backfill_metadata(conn)
+                    derived, thumb_failed = ensure_thumbnails(conn, force=args.force)
+                finally:
+                    conn.close()
+            except Exception as exc:  # noqa: BLE001
+                image_stage_error = exc
+                logger.error("image stage raised an exception: %s", exc)
             logger.info("image stage: %d images, %d thumbnails derived, %d refused by policy",
                         done, derived, refused)
-            if failed or thumb_failed:
-                # audit trail distinguishes a published canonical DB from an
-                # incomplete image cache (S0-1). Runs BEFORE the checkpoint below
-                # so the recomputed db_sha256 covers it too (P1-1).
+            if failed or thumb_failed or image_stage_error is not None:
                 try:
                     run_conn = connect(db_path)
                     try:
@@ -1673,40 +1880,55 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                         run_conn.close()
                 except sqlite3.Error:
                     pass
-            # The image stage (and the audit note above) modified the live DB, so
-            # the post-publish db_sha256 / report_sha256 recorded at publish time
-            # are now stale (P1-1). Checkpoint the WAL so the file hash reflects
-            # the true DB, then recompute and re-stamp manifest + report. Any of
-            # these failing must NOT produce image_stage=ok or a stale hash
-            # masquerading as fresh (P0-2).
-            chk = connect(db_path)
-            checkpoint_ok = checkpoint_and_close(chk)
+            checkpoint_ok = False
+            try:
+                chk = connect(db_path)
+                checkpoint_ok = checkpoint_and_close(chk)
+            except sqlite3.Error as exc:
+                logger.error("image stage: could not open DB for checkpoint: %s", exc)
             if not checkpoint_ok:
                 logger.error(
                     "image stage: WAL checkpoint failed; db_sha256 may describe the "
                     "uncheckpointed file — DATABASE PUBLISHED but hash records stale"
                 )
             db_sha = _sha256(db_path) if checkpoint_ok else None
-            restamp_ok = True
+            restamp_ok = False
             if db_sha:
                 try:
                     _restamp_report_db_sha(report_path, db_sha)
+                    report_data = json.loads(report_path.read_text("utf-8"))
+                    restamp_ok = (
+                        isinstance(report_data, dict)
+                        and report_data.get("db_sha256") == db_sha
+                    )
+                    if not restamp_ok:
+                        logger.error(
+                            "image stage: re-stamped report does not bind database sha"
+                        )
                 except (OSError, ValueError) as exc:
-                    restamp_ok = False
                     logger.error(
                         "could not re-stamp report db_sha256 after image stage: %s — "
-                        "DATABASE PUBLISHED but the report hash was NOT refreshed; "
-                        "the old report file is preserved for recovery", exc,
+                        "DATABASE PUBLISHED but the report hash was NOT refreshed", exc,
                     )
+            else:
+                logger.error("image stage: report hash refresh skipped (no db_sha)")
             if restamp_ok and db_sha:
                 manifest["database_sha256"] = db_sha
-                new_report_sha = _sha256(report_path) if report_path.exists() else None
+                new_report_sha = _sha256(report_path)
                 if new_report_sha:
                     manifest["report_sha256"] = new_report_sha
-            manifest["image_stage"] = (
-                "failed" if (failed or thumb_failed or not checkpoint_ok or not restamp_ok)
-                else "ok"
+                else:
+                    manifest["report_sha256"] = None
+                    restamp_ok = False
+            else:
+                # invalidate stale hashes instead of leaving pre-image-stage values
+                manifest["database_sha256"] = None
+                manifest["report_sha256"] = None
+            stage_failed = bool(
+                failed or thumb_failed or image_stage_error is not None
+                or not checkpoint_ok or not restamp_ok
             )
+            manifest["image_stage"] = "failed" if stage_failed else "ok"
             try:
                 write_manifest(manifest, manifest_path)
                 manifest_ok = True
@@ -1716,13 +1938,14 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                     "could not record image stage in manifest: %s — DATABASE PUBLISHED "
                     "but the manifest was not updated", exc,
                 )
-            if failed or thumb_failed or not checkpoint_ok or not restamp_ok or not manifest_ok:
+            if stage_failed or not manifest_ok:
                 logger.error(
-                    "image stage incomplete: downloads=%d thumbnails=%d "
-                    "checkpoint=%s restamp=%s manifest=%s — the canonical DB is "
-                    "published but image/hash records are incomplete; re-run "
+                    "image stage incomplete: downloads_failed=%d thumbnails_failed=%d "
+                    "exception=%r checkpoint=%s restamp=%s manifest=%s — the canonical DB "
+                    "is published but image/hash records are incomplete; re-run "
                     "scripts/download_images.py or sync_data.py to reconcile",
-                    failed, thumb_failed, checkpoint_ok, restamp_ok, manifest_ok,
+                    failed, thumb_failed, image_stage_error, checkpoint_ok, restamp_ok,
+                    manifest_ok,
                 )
                 return 1
         return 0
@@ -1750,19 +1973,28 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
         return 1
     finally:
         if fetcher is not None:
-            fetcher.close()
+            try:
+                fetcher.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("could not close HTTP fetcher cleanly: %s", exc)
         if conn is not None:
             try:
                 conn.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                logger.error("could not close candidate database cleanly: %s", exc)
         if not keep_candidate:
-            cleanup_db_files(candidate)
+            try:
+                cleanup_db_files(candidate)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("could not clean candidate database files: %s", exc)
         # staged reports are either promoted (publish success), intentionally
         # discarded (pre-publish failure), or retained for recovery when a
         # post-publish report promotion failed (P1-2).
         if not keep_staging:
-            shutil.rmtree(staging_reports, ignore_errors=True)
+            try:
+                shutil.rmtree(staging_reports, ignore_errors=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("could not clean staging reports: %s", exc)
 
 
 # console-script alias: `sync-data` (see pyproject.toml [project.scripts])

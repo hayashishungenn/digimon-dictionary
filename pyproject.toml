@@ -1,6 +1,6 @@
 [project]
 name = "digidex"
-version = "0.1.0"
+version = "0.1.1"
 description = "Digimon Complete Dex — canonical knowledge base & web encyclopedia"
 readme = "README.md"
 requires-python = ">=3.12"

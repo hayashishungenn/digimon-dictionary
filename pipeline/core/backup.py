@@ -63,7 +63,8 @@ class BackupError(Exception):
 
 
 def _now_ts() -> str:
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+    now = datetime.now(UTC)
+    return now.strftime("%Y%m%dT%H%M%S") + f".{now.microsecond // 1000:03d}"
 
 
 def _sha256(path: Path) -> str | None:
@@ -71,6 +72,52 @@ def _sha256(path: Path) -> str | None:
         return _hash_bytes(path.read_bytes())
     except OSError:
         return None
+
+
+def _sha256_required(path: Path) -> str:
+    """SHA-256 for backup creation; any read error fails closed (never null)."""
+    try:
+        return _hash_bytes(path.read_bytes())
+    except OSError as exc:
+        raise BackupError(f"cannot read {path} for SHA-256: {exc}") from exc
+
+
+def _is_link_or_junction(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+        is_junction = getattr(p, "is_junction", None)
+        return bool(is_junction and is_junction())
+    except OSError:
+        return True
+
+
+def _validate_image_source_tree(root: Path) -> None:
+    """Reject symlinks, junctions and non-regular entries before copying images."""
+    if _is_link_or_junction(root):
+        raise BackupError(f"image source is a symlink/junction; refusing: {root}")
+    if not root.is_dir():
+        raise BackupError(f"image source is not a directory; refusing: {root}")
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError as exc:
+            raise BackupError(f"cannot scan image source {cur}: {exc}") from exc
+        for ent in entries:
+            p = Path(ent.path)
+            if _is_link_or_junction(p):
+                raise BackupError(f"symlink/junction not allowed in image source: {p}")
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    stack.append(p)
+                elif ent.is_file(follow_symlinks=False):
+                    continue
+                else:
+                    raise BackupError(f"non-regular file in image source: {p}")
+            except OSError as exc:
+                raise BackupError(f"cannot inspect image source entry {p}: {exc}") from exc
 
 
 def _hash_bytes(data: bytes) -> str:
@@ -137,8 +184,8 @@ def _tree_digest(root: Path) -> dict:
         paths = sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix())
         for p in paths:
             rel = p.relative_to(root).as_posix()
-            if p.is_symlink():
-                raise BackupError(f"symlink not allowed in backup tree: {p}")
+            if _is_link_or_junction(p):
+                raise BackupError(f"symlink/junction not allowed in backup tree: {p}")
             if p.is_dir():
                 continue
             if not p.is_file():
@@ -303,8 +350,6 @@ def create_backup(
     interleave (a lock held elsewhere fails fast as BackupError). Callers that
     already hold the lock pass ``lock=False``.
     """
-    if not db_path.exists():
-        raise BackupError(f"database does not exist: {db_path}")
     kwargs = dict(
         db_path=db_path, out_dir=out_dir, with_images=with_images,
         state_path=state_path, manifest_path=manifest_path,
@@ -336,19 +381,13 @@ def _create_backup_locked(
     keep: int | None = None,
     images_dir: Path | None = None,
 ) -> Path:
-    """Create a timestamped backup directory and return its path.
+    """Create a backup in an exclusively-owned staging dir, then publish it.
 
-    The copied database is validated (integrity + hash) before ``backup.json``
-    is written, so a corrupted copy never masquerades as a valid backup.
-    ``keep`` prunes the oldest backups beyond the newest ``keep`` — always
-    inside the backup ROOT that holds ``out_dir`` (a custom ``--out`` never
-    prunes the default root, P1-1).
-
-    ``conflicts_path`` / ``manual_review_path`` default to
-    ``CONFLICT_PATH`` / ``MANUAL_REVIEW_PATH``; a missing optional file is
-    recorded in ``missing_files`` (not a backup failure). Every copied file is
-    recorded in ``backup.json`` with its relative path, size and SHA-256 so a
-    later ``validate_backup`` can detect tampering.
+    P0-1: an existing ``out_dir`` (file, symlink, empty or non-empty directory)
+    is never overwritten or cleaned. All work happens in a private staging
+    directory under ``backup_root``; only after every copy, digest and
+    ``validate_backup`` pass is it renamed to the final unique directory. Any
+    failure cleans only this call's staging directory.
     """
     from .config import REPORTS_DIR
 
@@ -356,120 +395,161 @@ def _create_backup_locked(
     manifest_path = manifest_path or manifest_path_for(db_path)
     conflicts_path = conflicts_path or CONFLICT_PATH
     manual_review_path = manual_review_path or MANUAL_REVIEW_PATH
-    out_dir = out_dir or BACKUP_DIR / f"backup-{_now_ts()}"
+    if out_dir is None:
+        out_dir = BACKUP_DIR / f"backup-{_now_ts()}-{secrets.token_hex(2)}"
+    out_dir = Path(out_dir)
     backup_root = out_dir.parent
 
+    # If a previous restore crashed mid-commit, recover its complete snapshot
+    # before deciding whether/how to back it up.
+    _recover_interrupted_restore_locked(db_path)
     if not db_path.exists():
         raise BackupError(f"database does not exist: {db_path}")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "reports").mkdir(parents=True, exist_ok=True)
-
-    # copy core files that exist (a missing runtime file is not a backup failure
-    # for the database itself, but the backup manifest must record it).
-    copied: dict[str, Path] = {}
-    missing: list[str] = []
-    source_of = {
-        "database": db_path,
-        "sync_state": state_path,
-        "publish_manifest": manifest_path,
-        "report_json": reports_dir / "data-quality.json",
-        "report_md": reports_dir / "data-quality.md",
-        "conflicts": conflicts_path,
-        "manual_review": manual_review_path,
-    }
-    for role, src in source_of.items():
-        target = out_dir / CORE_FILES[role]
-        if not src.exists():
-            missing.append(role)
-            continue
-        if role == "database":
-            # Consistent online snapshot via SQLite's backup API: includes
-            # committed WAL frames and never depends on a raw file copy of an
-            # uncheckpointed WAL (Helium P0-2/P0-4).
-            _consistent_db_copy(src, target)
-        else:
-            shutil.copy2(src, target)
-        copied[role] = target
-
-    img_root = images_dir or IMAGES_DIR
-    images_digest = None
-    if with_images and img_root.exists():
-        img_target = out_dir / IMAGES_SUBDIR
-        if img_target.exists():
-            shutil.rmtree(img_target)
-        shutil.copytree(img_root, img_target)
-        tree = _tree_digest(img_target)
-        images_digest = {
-            "digest": tree["digest"], "files": tree["files"], "bytes": tree["bytes"],
-        }
-        includes_images = True
-    else:
-        includes_images = False
-
-    db_copy = out_dir / CORE_FILES["database"]
-    if "database" not in copied or not verify_integrity(db_copy) \
-            or not _validate_db_backup(db_copy, source_db=db_path):
-        # leave no half-built backup dir behind
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise BackupError(f"backed-up database failed validation: {db_copy}")
-
-    manifest = read_manifest(manifest_path) or {}
-    db_sha = _sha256(db_copy)
-    db_size = db_copy.stat().st_size
-    # the backup's schema/identity/snapshot are the COPY'S actual values
-    # (authoritative); a stale publish manifest never overrides the DB.
-    db_schema = _user_version_strict(db_copy)
-    identity = _db_identity(db_copy)
-    latest = _db_latest_run(db_copy)
-    actual_snapshot = _db_snapshot_date(db_copy, immutable=True)
-    snapshot_date = (latest or {}).get("snapshot_date") or actual_snapshot \
-        or manifest.get("snapshot_date")
-    run_id = (latest or {}).get("run_id") or manifest.get("run_id")
-    sources = (latest or {}).get("sources")
-    if not sources:
-        raw_sources = manifest.get("sources")
-        if isinstance(raw_sources, list):
-            sources = [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
-    sources = sources or []
-    backup_meta = {
-        "backup_id": out_dir.name,
-        "created_at": _now_ts(),
-        "snapshot_date": snapshot_date,
-        "run_id": run_id,
-        "sources": sources,
-        "database_sha256": db_sha,
-        "database_size": db_size,
-        "schema_version": db_schema,
-        "logical_identity": identity,
-        "includes_images": includes_images,
-        "images_digest": images_digest,
-        "image_stage": manifest.get("image_stage"),
-        "files": {
-            role: {
-                "path": CORE_FILES[role].as_posix(),
-                "size": p.stat().st_size,
-                "sha256": _sha256(p),
-            }
-            for role, p in copied.items()
-        },
-        "missing_files": sorted(missing),
-    }
-    (out_dir / BACKUP_MANIFEST).write_text(
-        json.dumps(backup_meta, indent=2, ensure_ascii=False), "utf-8"
-    )
-    # self-check: never hand back a backup that its own strict validator rejects
+    if out_dir.exists() or out_dir.is_symlink():
+        raise BackupError(
+            f"backup target already exists; refusing to overwrite or delete it: {out_dir}"
+        )
     try:
-        validate_backup(out_dir)
-    except BackupError:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise
+        backup_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BackupError(f"cannot create backup root {backup_root}: {exc}") from exc
+    if not backup_root.is_dir() or _is_link_or_junction(backup_root):
+        raise BackupError(f"backup root is not a real directory: {backup_root}")
 
-    if keep is not None:
-        pruned = prune_backups(backup_root, keep=keep, keep_exact=out_dir)
-        if pruned:
-            print(f"pruned old backups: {[p.name for p in pruned]}")
-    return out_dir
+    try:
+        work_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=str(backup_root)))
+    except OSError as exc:
+        raise BackupError(f"cannot create backup staging directory under {backup_root}: {exc}") from exc
+
+    published = False
+    try:
+        (work_dir / "reports").mkdir(parents=True, exist_ok=True)
+
+        copied: dict[str, Path] = {}
+        missing: list[str] = []
+        source_of = {
+            "database": db_path,
+            "sync_state": state_path,
+            "publish_manifest": manifest_path,
+            "report_json": reports_dir / "data-quality.json",
+            "report_md": reports_dir / "data-quality.md",
+            "conflicts": conflicts_path,
+            "manual_review": manual_review_path,
+        }
+        for role, src in source_of.items():
+            target = work_dir / CORE_FILES[role]
+            if not src.exists():
+                missing.append(role)
+                continue
+            try:
+                if role == "database":
+                    _consistent_db_copy(src, target)
+                else:
+                    shutil.copy2(src, target)
+            except (OSError, sqlite3.Error) as exc:
+                raise BackupError(f"backup copy failed for {role} ({src}): {exc}") from exc
+            copied[role] = target
+
+        img_root = images_dir or IMAGES_DIR
+        images_digest = None
+        if with_images and img_root.exists():
+            _validate_image_source_tree(img_root)
+            img_target = work_dir / IMAGES_SUBDIR
+            try:
+                shutil.copytree(img_root, img_target, symlinks=True)
+            except OSError as exc:
+                raise BackupError(f"image cache copy failed: {exc}") from exc
+            tree = _tree_digest(img_target)
+            images_digest = {
+                "digest": tree["digest"], "files": tree["files"], "bytes": tree["bytes"],
+            }
+            includes_images = True
+        else:
+            includes_images = False
+
+        db_copy = work_dir / CORE_FILES["database"]
+        if "database" not in copied or not verify_integrity(db_copy) \
+                or not _validate_db_backup(db_copy, source_db=db_path):
+            raise BackupError(f"backed-up database failed validation: {db_copy}")
+
+        manifest = read_manifest(manifest_path) or {}
+        db_sha = _sha256_required(db_copy)
+        try:
+            db_size = db_copy.stat().st_size
+        except OSError as exc:
+            raise BackupError(f"cannot stat backup database: {exc}") from exc
+        db_schema = _user_version_strict(db_copy)
+        identity = _db_identity(db_copy)
+        latest = _db_latest_run(db_copy)
+        actual_snapshot = _db_snapshot_date(db_copy, immutable=True)
+        snapshot_date = (latest or {}).get("snapshot_date") or actual_snapshot \
+            or manifest.get("snapshot_date")
+        run_id = (latest or {}).get("run_id") or manifest.get("run_id")
+        sources = (latest or {}).get("sources")
+        if not sources:
+            raw_sources = manifest.get("sources")
+            if isinstance(raw_sources, list):
+                sources = [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
+        sources = sources or []
+        files_meta: dict[str, dict[str, Any]] = {}
+        for role, p in copied.items():
+            try:
+                size = p.stat().st_size
+            except OSError as exc:
+                raise BackupError(f"cannot stat backup file {p}: {exc}") from exc
+            files_meta[role] = {
+                "path": CORE_FILES[role].as_posix(),
+                "size": size,
+                "sha256": _sha256_required(p),
+            }
+        backup_meta = {
+            "backup_id": out_dir.name,
+            "created_at": _now_ts(),
+            "snapshot_date": snapshot_date,
+            "run_id": run_id,
+            "sources": sources,
+            "database_sha256": db_sha,
+            "database_size": db_size,
+            "schema_version": db_schema,
+            "logical_identity": identity,
+            "includes_images": includes_images,
+            "images_digest": images_digest,
+            "image_stage": manifest.get("image_stage"),
+            "files": files_meta,
+            "missing_files": sorted(missing),
+        }
+        try:
+            (work_dir / BACKUP_MANIFEST).write_text(
+                json.dumps(backup_meta, indent=2, ensure_ascii=False), "utf-8"
+            )
+        except OSError as exc:
+            raise BackupError(f"cannot write backup manifest: {exc}") from exc
+        validate_backup(work_dir)
+
+        # publish only after full validation; never replace an existing path
+        if out_dir.exists() or out_dir.is_symlink():
+            raise BackupError(
+                f"backup target appeared before publish; refusing to overwrite: {out_dir}"
+            )
+        try:
+            os.rename(work_dir, out_dir)
+        except OSError as exc:
+            raise BackupError(f"could not publish backup directory {out_dir}: {exc}") from exc
+        published = True
+
+        if keep is not None:
+            pruned = prune_backups(backup_root, keep=keep, keep_exact=out_dir)
+            if pruned:
+                print(f"pruned old backups: {[p.name for p in pruned]}")
+        return out_dir
+    except BaseException:
+        if not published and work_dir.exists() and work_dir.parent == backup_root \
+                and work_dir.name.startswith(f".{out_dir.name}.staging-"):
+            try:
+                shutil.rmtree(work_dir)
+            except OSError as cleanup_exc:
+                logger.error("could not clean backup staging dir %s: %s", work_dir, cleanup_exc)
+        raise
 
 
 def _read_user_version(db_path: Path) -> int:
@@ -504,25 +584,42 @@ def _evidence_signature(info: dict) -> str:
 def prune_backups(backup_root: Path, keep: int, keep_exact: Path | None = None) -> list[Path]:
     """Delete the oldest backups beyond ``keep``; returns only paths actually removed.
 
-    ``keep_exact`` (the backup just created) is always retained regardless of
-    its sort position or ``keep`` value. Removal follows the real newest-first
-    order of backups under ``backup_root``; deletion failures are logged and
-    never counted as removed.
+    Paths are compared after ``resolve()`` so a relative backup_root and an
+    absolute keep_exact referring to the same backup cannot mis-delete it.
+    ``keep_exact`` is always retained; deletion failures are logged and never
+    counted as removed.
     """
     if keep < 0:
         return []
-    ordered = list_backups(backup_root)
-    if keep_exact is not None:
-        keep_exact = Path(keep_exact)
-        if keep_exact not in ordered and keep_exact.exists():
-            ordered = [keep_exact, *ordered]
+    root = Path(backup_root)
+    try:
+        root_norm = root.resolve()
+    except OSError:
+        root_norm = root.absolute()
+    keep_exact_path = Path(keep_exact) if keep_exact is not None else None
+    keep_norm = keep_exact_path.resolve() if keep_exact_path is not None else None
+
+    def _norm(p: Path) -> Path:
+        try:
+            return p.resolve()
+        except OSError:
+            return p.absolute()
+
+    ordered = list_backups(root)
+    seen_norms = {_norm(p) for p in ordered}
+    if keep_exact_path is not None and keep_norm is not None \
+            and keep_norm not in seen_norms and keep_exact_path.exists():
+        ordered = [keep_exact_path, *ordered]
     victims: list[Path] = []
-    if keep_exact is not None:
-        # Always leave keep_exact; when keep>0 also leave the newest keep-1 others.
+    if keep_exact_path is not None:
         target = max(keep, 1)
         remaining = list(ordered)
         while len(remaining) > target:
-            victim = next((p for p in reversed(remaining) if p != keep_exact), None)
+            victim = next(
+                (p for p in reversed(remaining)
+                 if keep_norm is None or _norm(p) != keep_norm),
+                None,
+            )
             if victim is None:
                 break
             remaining.remove(victim)
@@ -530,10 +627,12 @@ def prune_backups(backup_root: Path, keep: int, keep_exact: Path | None = None) 
     else:
         victims = ordered[keep:]
     removed: list[Path] = []
-    root = Path(backup_root)
     for p in victims:
         try:
-            if p.parent != root or p == keep_exact or not p.is_dir() or p.is_symlink():
+            p_norm = _norm(p)
+            parent_norm = _norm(p.parent)
+            if parent_norm != root_norm or (keep_norm is not None and p_norm == keep_norm) \
+                    or not p.is_dir() or _is_link_or_junction(p):
                 logger.error("refusing to prune unverified backup path %s", p)
                 continue
             shutil.rmtree(p)
@@ -711,21 +810,6 @@ def validate_backup(backup_dir: Path) -> dict:
     actual_snapshot = _db_snapshot_date(db_copy, immutable=True)
     latest = _db_latest_run(db_copy)
     latest_snap = (latest or {}).get("snapshot_date")
-    if snapshot_date is None:
-        # Null is only valid when neither the DB snapshot table nor its latest
-        # sync_run carries snapshot-date evidence.
-        if actual_snapshot is not None or latest_snap:
-            raise BackupError("backup manifest missing snapshot_date for a database with snapshots")
-    else:
-        if actual_snapshot is not None and actual_snapshot != snapshot_date:
-            # The snapshot table's latest row is authoritative unless the DB's
-            # latest sync_run carries a source snapshot date (both are DB-owned;
-            # when they disagree the run date below still binds the manifest).
-            if not latest_snap:
-                raise BackupError(
-                    f"backup snapshot_date {snapshot_date!r} does not match database snapshot "
-                    f"{actual_snapshot!r}"
-                )
     sources = meta.get("sources")
     if not isinstance(sources, list) or not all(
         isinstance(x, str) and x.strip() for x in sources
@@ -734,21 +818,49 @@ def validate_backup(backup_dir: Path) -> dict:
     run_id = meta.get("run_id")
     if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
         raise BackupError("backup manifest run_id must be a non-empty string or null")
+
     if latest is not None:
-        if run_id is not None and run_id != latest["run_id"]:
+        # DB has a latest run record: run_id must be present and match it,
+        # sources must match that run's source set, and snapshot_date must match
+        # the run/snapshot evidence (or both be absent).
+        if not isinstance(run_id, str) or not run_id.strip() or run_id != latest["run_id"]:
             raise BackupError(
                 f"backup run_id {run_id!r} does not match database latest run "
                 f"{latest['run_id']!r}"
             )
-        if latest["sources"] and sorted(sources) != sorted(latest["sources"]):
+        if sorted(sources) != sorted(latest["sources"]):
             raise BackupError(
                 f"backup sources {sources} do not match database run sources {latest['sources']}"
             )
-        if latest_snap and latest_snap != snapshot_date:
+        expected_snap = latest_snap if latest_snap else actual_snapshot
+        if expected_snap is None:
+            if snapshot_date is not None:
+                raise BackupError(
+                    "backup manifest declares snapshot_date but the database has no "
+                    "snapshot-date evidence"
+                )
+        elif snapshot_date != expected_snap:
             raise BackupError(
-                f"backup snapshot_date {snapshot_date!r} does not match database run "
-                f"{latest_snap!r}"
+                f"backup snapshot_date {snapshot_date!r} does not match database evidence "
+                f"{expected_snap!r}"
             )
+    else:
+        # No sync_run evidence: the manifest may not claim a run/source identity,
+        # and a non-null snapshot_date must match the DB snapshot table if any.
+        if run_id is not None:
+            raise BackupError(
+                "backup manifest declares run_id but the database has no latest run record"
+            )
+        if sources:
+            raise BackupError(
+                "backup manifest declares sources but the database has no latest run record"
+            )
+        if snapshot_date is not None:
+            if actual_snapshot is None or snapshot_date != actual_snapshot:
+                raise BackupError(
+                    "backup manifest declares snapshot_date but the database has no "
+                    f"matching snapshot evidence ({actual_snapshot!r})"
+                )
 
     includes_images = meta.get("includes_images")
     if not isinstance(includes_images, bool):
@@ -784,25 +896,63 @@ def restore_backup(
     state_path: Path | None = None,
     manifest_path: Path | None = None,
     reports_dir: Path | None = None,
+    conflicts_path: Path | None = None,
+    manual_review_path: Path | None = None,
     dry_run: bool = False,
 ) -> list[Path]:
     """Restore a validated backup onto the live paths.
 
-    Two-phase: first validate the backup and stage every target as a ``.tmp``
-    file (DB temp re-verified), then atomically replace each target. A failure
-    in the staging phase leaves the live DB untouched. Returns the restored
-    paths (for dry_run, the paths that *would* be restored).
-
-    Runtime records (sync state / manifest / reports) default to the TARGET's
-    directory — never the global data/ dir — so restoring to a non-default
-    path cannot clobber the live dataset's runtime files (review finding).
+    Two-phase: validate + stage in uniquely named temp files, then commit
+    under ``sync_lock`` with a durable rollback journal. Failures before commit
+    leave live targets untouched; a crash during commit is recovered on the
+    next restore/create call by ``recover_interrupted_restore``.
     """
-    from .config import REPORTS_DIR  # noqa: F401  (used only via default)
+    from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
 
-    # defaults follow the target's directory, not the global data/ paths
+    backup_dir = Path(backup_dir)
+    db_path = Path(db_path)
+    state_path = Path(state_path) if state_path is not None else None
+    manifest_path = Path(manifest_path) if manifest_path is not None else None
+    reports_dir = Path(reports_dir) if reports_dir is not None else None
+    conflicts_path = Path(conflicts_path) if conflicts_path is not None else None
+    manual_review_path = Path(manual_review_path) if manual_review_path is not None else None
+    # Recover any journal left by an abrupt process termination before staging.
+    if not dry_run and _restore_journal_path(db_path).exists():
+        try:
+            with sync_lock(db_lock_path(db_path)):
+                _recover_interrupted_restore_locked(db_path)
+        except SyncLockError as exc:
+            raise BackupError(f"sync in progress; cannot restore: {exc}") from exc
+
+    implicit_paths = {
+        "sync_state": state_path is None,
+        "publish_manifest": manifest_path is None,
+        "reports": reports_dir is None,
+        "conflicts": conflicts_path is None,
+        "manual_review": manual_review_path is None,
+    }
     state_path = state_path or db_path.parent / ".sync_state.json"
     manifest_path = manifest_path or manifest_path_for(db_path)
     reports_dir = reports_dir or db_path.parent / "reports"
+    conflicts_path = conflicts_path or db_path.parent / "data_conflicts.json"
+    manual_review_path = manual_review_path or db_path.parent / "manual_review_queue.json"
+
+    # Same-directory datasets share the default runtime filenames. If a custom
+    # DB filename is restored while implicit runtime files already exist in that
+    # directory, require explicit isolated paths instead of overwriting them.
+    shared_runtime = [
+        p for p in (state_path, manifest_path, reports_dir,
+                    conflicts_path, manual_review_path)
+        if p.exists() or p.is_symlink()
+    ]
+    if db_path.name != "digidex.sqlite" and any(implicit_paths.values()) and shared_runtime:
+        raise BackupError(
+            "shared runtime files already exist beside this database "
+            f"({', '.join(str(p) for p in shared_runtime)}); pass explicit "
+            "state_path/manifest_path/reports_dir/conflicts_path/manual_review_path "
+            "to isolate this restore"
+        )
+
     info = validate_backup(backup_dir)
 
     targets = {
@@ -811,12 +961,11 @@ def restore_backup(
         "publish_manifest": manifest_path,
         "report_json": reports_dir / "data-quality.json",
         "report_md": reports_dir / "data-quality.md",
-        # P1-1: conflicts / manual review ride along when the backup has them
-        # (optional — a backup made before these files existed is still valid).
-        "conflicts": db_path.parent / "data_conflicts.json",
-        "manual_review": db_path.parent / "manual_review_queue.json",
+        # optional runtime files when the backup carries them
+        "conflicts": conflicts_path,
+        "manual_review": manual_review_path,
     }
-    staged: list[tuple[Path, Path]] = []  # (temp/source, target)
+    staged: list[tuple[Path, Path]] = []
     created_dirs: list[Path] = []
 
     def _ensure_parent(parent: Path) -> None:
@@ -837,23 +986,32 @@ def restore_backup(
     try:
         for role, target in targets.items():
             rel = CORE_FILES[role]
+            expected_present = role in (info.get("files") or {})
             src = backup_dir / rel
-            if not src.exists():
-                continue  # runtime file was not in this backup
+            if not expected_present:
+                # recorded missing role: do not touch the live target
+                continue
+            if src.is_symlink() or not src.is_file():
+                raise BackupError(
+                    f"backup source for role {role!r} disappeared or is invalid: {src}"
+                )
             if dry_run:
-                staged.append((src, target))  # nothing written, no dirs created
+                staged.append((src, target))
                 continue
             _ensure_parent(target.parent)
             if target.exists() and target.is_dir():
                 raise BackupError(f"cannot restore file over existing directory: {target}")
             tmp = _staging_path(target)
-            shutil.copy2(src, tmp)
-            staged.append((tmp, target))
-        # P2-06: a backup made with --with-images carries an images/ dir — restore
-        # it beside the target DB so the image cache comes back with the data.
+            staged.append((tmp, target))  # register before partial copy for cleanup
+            try:
+                shutil.copy2(src, tmp)
+            except OSError as exc:
+                raise BackupError(f"staging copy failed for {rel}: {exc}") from exc
         images_src = backup_dir / IMAGES_SUBDIR
         images_target = db_path.parent / IMAGES_SUBDIR
-        if images_src.is_dir():
+        if info.get("includes_images"):
+            if images_src.is_symlink() or not images_src.is_dir():
+                raise BackupError(f"backup images directory missing/invalid: {images_src}")
             if dry_run:
                 staged.append((images_src, images_target))
             else:
@@ -863,14 +1021,16 @@ def restore_backup(
                         f"cannot restore directory over existing file: {images_target}"
                     )
                 tmp = _staging_path(images_target)
-                shutil.copytree(images_src, tmp)
-                staged.append((tmp, images_target))
-        # every staged item is bound back to the validated manifest evidence
+                staged.append((tmp, images_target))  # register before partial copy
+                try:
+                    shutil.copytree(images_src, tmp, symlinks=True)
+                except OSError as exc:
+                    raise BackupError(f"staging images copy failed: {exc}") from exc
         if not dry_run:
             db_entry = next(((tmp, target) for tmp, target in staged if target == db_path), None)
-            if db_entry is not None and not _temp_db_matches(db_entry[0], info):
-                raise BackupError(f"staged database failed re-validation: {db_entry[0]}")
-            if not _staged_matches_info(staged, info, db_path):
+            if db_entry is None or not _temp_db_matches(db_entry[0], info):
+                raise BackupError(f"staged database failed re-validation: {db_entry[0] if db_entry else 'missing'}")
+            if not _staged_matches_info(staged, info, db_path, targets, images_target):
                 raise BackupError("staged restore files do not match validated backup evidence")
     except Exception:
         if not dry_run:
@@ -881,36 +1041,24 @@ def restore_backup(
     if dry_run:
         return [t for _, t in staged]
 
-    # commit phase — serialized with the sync pipeline and made rollback-safe
-    # (P1-05): every live target is first moved into a private rollback dir,
-    # then the staged file/directory is atomically moved in. If ANY replace
-    # fails, every already-committed target is restored in reverse order, so
-    # all live files stay from a single snapshot (DB + state + manifest + reports).
-    from pipeline.core.lock import SyncLockError, db_lock_path, sync_lock
-
+    journal_db_path = db_path
     try:
         with sync_lock(db_lock_path(db_path)):
-            # TOCTOU re-check: the backup directory and every staged copy must
-            # still be the exact evidence validated above, re-validated while
-            # holding the same writer lock used for the commit.
             fresh = validate_backup(backup_dir)
             if _evidence_signature(fresh) != _evidence_signature(info):
                 raise BackupError(
                     "backup changed between validation and restore commit; refusing"
                 )
-            if not _staged_matches_info(staged, info, db_path):
+            if not _staged_matches_info(staged, info, db_path, targets, images_target):
                 raise BackupError(
                     "staged restore files changed between staging and commit; refusing"
                 )
-            committed = _commit_with_rollback(staged)
+            committed = _commit_with_rollback(staged, journal_db_path=journal_db_path)
     except SyncLockError as exc:
         _cleanup_temps(staged)
         _remove_empty_dirs(created_dirs)
         raise BackupError(f"sync in progress; cannot restore: {exc}") from exc
     except Exception:
-        # Preflight/type-mismatch failures happen before _commit_with_rollback
-        # enters its own cleanup; remove only our uniquely-named staging temps
-        # and any target directories we created that are still empty.
         _cleanup_temps(staged)
         _remove_empty_dirs(created_dirs)
         raise
@@ -967,17 +1115,186 @@ def _cleanup_rollback_roots(roots: dict[Path, Path]) -> None:
             )
 
 
-def _commit_with_rollback(staged: list[tuple[Path, Path]]) -> list[Path]:
+def _restore_journal_path(db_path: Path) -> Path:
+    key = _hash_bytes(str(Path(db_path).resolve()).casefold().encode("utf-8"))[:12]
+    return Path(db_path).parent / f".digidex-restore-{key}.journal.json"
+
+
+def _write_restore_journal(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        try:
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _remove_restore_journal(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.error("could not remove restore journal %s: %s", path, exc)
+
+
+def _journal_entry_serializable(entry: dict) -> dict:
+    return {
+        "idx": entry["idx"],
+        "target": str(entry["target"]),
+        "root": str(entry["root"]),
+        "original": str(entry["original"]) if entry.get("original") is not None else None,
+        "staged": str(entry["tmp"]),
+        "had_original": bool(entry["had_original"]),
+        "is_dir": bool(entry["is_dir"]),
+        "state": entry["state"],
+    }
+
+
+def _unique_path(root: Path, stem: str, name: str) -> Path:
+    p = root / f"{stem}-{name}"
+    if p.exists() or p.is_symlink():
+        p = root / f"{stem}-{secrets.token_hex(3)}-{name}"
+    return p
+
+
+def _validate_journal_entries(db_path: Path, data: Any) -> list[dict]:
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise BackupError("invalid restore journal format")
+    if str(Path(db_path).resolve()) != data.get("db_path"):
+        raise BackupError("restore journal belongs to a different database path")
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise BackupError("invalid restore journal entries")
+    out: list[dict] = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            raise BackupError("invalid restore journal entry")
+        try:
+            target = Path(raw["target"])
+            root = Path(raw["root"])
+            original = Path(raw["original"]) if raw.get("original") is not None else None
+            staged = Path(raw["staged"])
+        except (KeyError, TypeError) as exc:
+            raise BackupError(f"invalid restore journal entry: {exc}") from exc
+        if not target.is_absolute() or not root.is_absolute() or not staged.is_absolute():
+            raise BackupError("restore journal contains non-absolute paths")
+        if root.parent != target.parent or not root.name.startswith(_ROLLBACK_PREFIX):
+            raise BackupError(f"restore journal rollback root is not authorized: {root}")
+        if _is_link_or_junction(root):
+            raise BackupError(f"restore journal rollback root is a link: {root}")
+        if original is not None and original.parent != root:
+            raise BackupError(f"restore journal original path is not inside rollback root: {original}")
+        if staged.parent != target.parent or not staged.name.startswith("."):
+            raise BackupError(f"restore journal staged path is not authorized: {staged}")
+        out.append({**raw, "target": target, "root": root, "original": original,
+                    "staged": staged})
+    return out
+
+
+def _recover_interrupted_restore_locked(db_path: Path) -> bool:
+    """Rollback a previous crashed restore commit using its durable journal."""
+    db_path = Path(db_path)
+    journal_path = _restore_journal_path(db_path)
+    if not journal_path.exists():
+        return False
+    try:
+        data = json.loads(journal_path.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"unreadable restore journal {journal_path}: {exc}") from exc
+    entries = _validate_journal_entries(db_path, data)
+    failures: list[str] = []
+    roots: dict[Path, Path] = {}
+    for entry in reversed(entries):
+        target: Path = entry["target"]
+        root: Path = entry["root"]
+        original: Path | None = entry["original"]
+        had_original = bool(entry.get("had_original"))
+        staged: Path = entry["staged"]
+        try:
+            if root.exists():
+                if not _is_our_rollback_root(root, target.parent):
+                    raise OSError(f"rollback root ownership check failed: {root}")
+                roots[target.parent] = root
+            if original is not None and (original.exists() or original.is_symlink()):
+                if target.exists() or target.is_symlink():
+                    root.mkdir(parents=True, exist_ok=True)
+                    os.replace(target, _unique_path(root, f"recover-new-{entry.get('idx', 0)}", target.name))
+                os.replace(original, target)
+            elif had_original:
+                state = entry.get("state")
+                if state == "prepared" and (target.exists() or target.is_symlink()):
+                    # Original move never happened (or target is still original).
+                    pass
+                else:
+                    raise OSError(
+                        f"original rollback copy missing for {target} (state={state!r})"
+                    )
+            else:
+                if target.exists() or target.is_symlink():
+                    root.mkdir(parents=True, exist_ok=True)
+                    os.replace(target, _unique_path(root, f"recover-new-{entry.get('idx', 0)}", target.name))
+            if staged.exists() or staged.is_symlink():
+                _remove_path(staged)
+        except OSError as exc:
+            failures.append(f"{target}: {exc}")
+    if failures:
+        logger.error(
+            "interrupted restore recovery FAILED (%s); journal retained at %s",
+            "; ".join(failures), journal_path,
+        )
+        raise BackupError(
+            f"interrupted restore recovery incomplete ({'; '.join(failures)}); "
+            f"journal and rollback copies retained at {journal_path}"
+        )
+    _remove_restore_journal(journal_path)
+    _cleanup_rollback_roots(roots)
+    logger.warning("recovered interrupted restore snapshot for %s", db_path)
+    return True
+
+
+def recover_interrupted_restore(db_path: Path, *, lock: bool = True) -> bool:
+    """Public entry: detect and roll back an interrupted restore commit."""
+    db_path = Path(db_path)
+    if not _restore_journal_path(db_path).exists():
+        return False
+    if not lock:
+        return _recover_interrupted_restore_locked(db_path)
+    from .lock import SyncLockError, db_lock_path, sync_lock
+
+    try:
+        with sync_lock(db_lock_path(db_path)):
+            return _recover_interrupted_restore_locked(db_path)
+    except SyncLockError as exc:
+        raise BackupError(f"sync in progress; cannot recover restore: {exc}") from exc
+
+
+def _commit_with_rollback(staged: list[tuple[Path, Path]], *,
+                          journal_db_path: Path | None = None) -> list[Path]:
     """Atomically commit staged items with reverse-order rollback.
 
-    Files and directories are handled with explicit kinds. Originals are moved
-    into a per-parent ``.digidex-rollback-*`` directory created by this call
-    (never a fixed sibling name like ``images.rollback``). The staged item is
-    then moved into place with ``os.replace``. On any failure the placed items
-    are moved aside and their originals restored in reverse order. Rollback
-    copies are deleted only after a successful commit and only when verified
-    to be our dedicated rollback dirs; if rollback itself fails the copies are
-    retained and the error reports their location.
+    P0-2: every rollback entry (with its pre-allocated original path and
+    explicit state) is registered BEFORE any os.replace moves an original, and
+    a durable journal is written before the first move when ``journal_db_path``
+    is supplied, so KeyboardInterrupt/MemoryError or process termination cannot
+    lose the original file.
     """
     items: list[tuple[Path, Path, bool]] = []
     for tmp, target in staged:
@@ -1003,70 +1320,113 @@ def _commit_with_rollback(staged: list[tuple[Path, Path]]) -> list[Path]:
             roots[parent] = root
         return root
 
-    placed: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    for idx, (tmp, target, is_dir) in enumerate(items):
+        had_original = target.exists() or target.is_symlink()
+        root = _rollback_root(target.parent)
+        original = root / f"orig-{idx}-{target.name}" if had_original else None
+        entries.append({
+            "idx": idx, "target": target, "root": root, "original": original,
+            "tmp": tmp, "is_dir": is_dir, "had_original": had_original,
+            "state": "prepared",
+        })
+
+    journal_path = _restore_journal_path(journal_db_path) if journal_db_path is not None else None
+    journal = None
+    if journal_path is not None and journal_db_path is not None:
+        journal = {
+            "version": 1,
+            "db_path": str(Path(journal_db_path).resolve()),
+            "entries": [_journal_entry_serializable(e) for e in entries],
+        }
+
+    def _flush_journal() -> None:
+        if journal_path is not None and journal is not None:
+            journal["entries"] = [_journal_entry_serializable(e) for e in entries]
+            _write_restore_journal(journal_path, journal)
+
     try:
-        for idx, (tmp, target, is_dir) in enumerate(items):
-            original: Path | None = None
-            if target.exists() or target.is_symlink():
-                root = _rollback_root(target.parent)
-                original = root / f"orig-{idx}-{target.name}"
-                os.replace(target, original)  # move the original aside
-            entry = {
-                "idx": idx, "target": target, "original": original,
-                "is_dir": is_dir, "committed": False,
-            }
-            placed.append(entry)
-            os.replace(tmp, target)  # atomic replace (file or directory)
-            entry["committed"] = True
-    except BaseException as exc:
-        rollback_failures: list[str] = []
-        # Roll back every placed target in REVERSE order. The new content is
-        # moved aside into the rollback dir (works uniformly for files and
-        # non-empty dirs on Windows/POSIX), then the original is moved back.
-        for entry in reversed(placed):
+        _flush_journal()
+        for entry in entries:
             target: Path = entry["target"]
             original: Path | None = entry["original"]
-            idx: int = entry["idx"]
+            if entry["had_original"]:
+                assert original is not None
+                os.replace(target, original)
+                entry["state"] = "original_moved"
+                _flush_journal()
+            os.replace(entry["tmp"], target)
+            entry["state"] = "installed"
+            _flush_journal()
+    except BaseException as exc:
+        rollback_failures: list[str] = []
+        rolled_count = 0
+        for entry in reversed(entries):
+            target = entry["target"]
+            root = entry["root"]
+            original = entry["original"]
             try:
-                root = _rollback_root(target.parent)
-                if target.exists() or target.is_symlink():
-                    os.replace(target, root / f"new-{idx}-{target.name}")
-                if original is not None:
-                    if original.exists() or original.is_symlink():
+                if entry["had_original"]:
+                    if original is not None and (original.exists() or original.is_symlink()):
+                        if target.exists() or target.is_symlink():
+                            root.mkdir(parents=True, exist_ok=True)
+                            os.replace(
+                                target,
+                                _unique_path(root, f"new-{entry['idx']}", target.name),
+                            )
                         os.replace(original, target)
+                        entry["state"] = "rolled_back"
+                        rolled_count += 1
+                    elif entry["state"] == "prepared" and (target.exists() or target.is_symlink()):
+                        # No original move happened (or wrapper raised before it).
+                        entry["state"] = "unchanged"
                     else:
                         raise OSError(f"original copy missing (expected {original})")
-                # original is None -> target was newly created by this commit;
-                # it is now moved aside into our rollback dir, restoring absence.
+                else:
+                    if target.exists() or target.is_symlink():
+                        root.mkdir(parents=True, exist_ok=True)
+                        os.replace(
+                            target,
+                            _unique_path(root, f"new-{entry['idx']}", target.name),
+                        )
+                    entry["state"] = "rolled_back"
+                    rolled_count += 1
             except OSError as rexc:
                 rollback_failures.append(f"{target}: {rexc}")
         if rollback_failures:
+            try:
+                _flush_journal()
+            except Exception:  # noqa: BLE001
+                pass
             retained = ", ".join(str(root) for root in roots.values())
             logger.error(
                 "restore rollback FAILED for %d target(s) (%s); original/new copies "
-                "retained at %s for manual recovery",
-                len(rollback_failures), "; ".join(rollback_failures), retained,
+                "retained at %s for manual recovery (journal=%s)",
+                len(rollback_failures), "; ".join(rollback_failures), retained, journal_path,
             )
             raise BackupError(
                 f"restore failed ({exc!r}) and rollback was incomplete "
                 f"({'; '.join(rollback_failures)}); recoverable copies retained at {retained}"
+                + (f" (journal {journal_path})" if journal_path else "")
             ) from exc
         logger.warning(
             "restore commit failed (%r); rolled back %d target(s) to the original snapshot",
-            exc, len(placed),
+            exc, rolled_count,
         )
+        if journal_path is not None:
+            _remove_restore_journal(journal_path)
         _cleanup_rollback_roots(roots)
         raise
     finally:
-        # remove staged temps that were never moved into place (on success they
-        # were os.replace'd to their targets and no longer exist)
-        for tmp, _target, _is_dir in items:
+        for entry in entries:
+            tmp = entry["tmp"]
             if tmp.exists():
                 _remove_path(tmp)
 
-    # success: drop only the rollback copies created by this operation
+    if journal_path is not None:
+        _remove_restore_journal(journal_path)
     _cleanup_rollback_roots(roots)
-    return [target for _, target, _ in items]
+    return [entry["target"] for entry in entries]
 
 
 def _temp_db_matches(tmp: Path, info: dict) -> bool:
@@ -1087,50 +1447,61 @@ def _temp_db_matches(tmp: Path, info: dict) -> bool:
 
 
 def _staged_matches_info(staged: list[tuple[Path, Path]], info: dict,
-                         db_path: Path) -> bool:
-    """Verify every staged file/dir still matches the validated manifest."""
+                         db_path: Path, targets: dict[str, Path] | None = None,
+                         images_target: Path | None = None) -> bool:
+    """Verify ALL declared-present roles (and images) are staged and match."""
     files_meta = info.get("files") or {}
-    for tmp, target in staged:
-        if target == db_path:
+    by_target = {target: tmp for tmp, target in staged}
+    if targets is None:
+        targets = {
+            "database": db_path,
+            "sync_state": db_path.parent / ".sync_state.json",
+            "publish_manifest": manifest_path_for(db_path),
+            "report_json": db_path.parent / "reports" / "data-quality.json",
+            "report_md": db_path.parent / "reports" / "data-quality.md",
+            "conflicts": db_path.parent / "data_conflicts.json",
+            "manual_review": db_path.parent / "manual_review_queue.json",
+        }
+    if images_target is None:
+        images_target = db_path.parent / IMAGES_SUBDIR
+    for role, entry in files_meta.items():
+        if role not in targets:
+            return False
+        tmp = by_target.get(targets[role])
+        if tmp is None or tmp.is_symlink() or not tmp.exists():
+            return False
+        if role == "database":
             if not _temp_db_matches(tmp, info):
                 return False
             continue
-        # map back from target name relative to db parent for runtime roles,
-        # and identify images dir separately
-        if tmp.is_dir() and not tmp.is_symlink():
-            if target.name == IMAGES_SUBDIR:
-                if not info.get("includes_images"):
-                    return False
-                try:
-                    tree = _tree_digest(tmp)
-                except BackupError:
-                    return False
-                declared = info.get("images_digest") or {}
-                actual = {"digest": tree["digest"], "files": tree["files"], "bytes": tree["bytes"]}
-                if json.dumps(declared, sort_keys=True) != json.dumps(actual, sort_keys=True):
-                    return False
-                continue
+        if not tmp.is_file():
             return False
-        role = None
-        for r, rel in CORE_FILES.items():
-            if r == "database":
-                continue
-            if target.name == rel.name:
-                role = r
-                break
-        if role is None or role not in files_meta:
-            return False
-        entry = files_meta[role]
         try:
-            if tmp.is_symlink() or not tmp.is_file():
-                return False
             if tmp.stat().st_size != entry.get("size"):
                 return False
-            sha = _sha256(tmp)
-        except OSError:
+            sha = _sha256_required(tmp)
+        except (OSError, BackupError):
             return False
-        if sha is None or sha != entry.get("sha256"):
+        if sha != entry.get("sha256"):
             return False
+    if info.get("includes_images"):
+        tmp = by_target.get(images_target)
+        if tmp is None or tmp.is_symlink() or not tmp.is_dir():
+            return False
+        try:
+            tree = _tree_digest(tmp)
+        except BackupError:
+            return False
+        declared = info.get("images_digest") or {}
+        actual = {"digest": tree["digest"], "files": tree["files"], "bytes": tree["bytes"]}
+        if json.dumps(declared, sort_keys=True) != json.dumps(actual, sort_keys=True):
+            return False
+    # No unexpected staged entries beyond declared roles/images.
+    expected = {targets[r] for r in files_meta if r in targets}
+    if info.get("includes_images"):
+        expected.add(images_target)
+    if set(by_target) != expected:
+        return False
     return True
 
 

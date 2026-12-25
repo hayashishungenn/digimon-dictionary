@@ -229,7 +229,16 @@ def test_api_review_export_overflow_refused(api_client, monkeypatch):
     silently truncated."""
     from apps.api import queries as q
 
-    monkeypatch.setattr(q, "count_review_items", lambda *a, **k: 20_000)
+    # P3: export uses one EXPORT_CAP+1 query (no separate count query)
+    def overflow_items(*a, **k):
+        assert k.get("limit") == 10_001
+        return [{}] * 10_001
+
+    monkeypatch.setattr(q, "list_review_items", overflow_items)
+    monkeypatch.setattr(
+        q, "count_review_items",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("export must not pre-count")),
+    )
     c = api_client
     r = c.get("/api/review/export", params={"format": "json"})
     assert r.status_code == 413

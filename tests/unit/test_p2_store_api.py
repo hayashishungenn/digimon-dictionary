@@ -369,11 +369,17 @@ def test_api_db_write_retries_when_path_swapped_between_check_and_open(tmp_path,
         return real_open(path)
 
     monkeypatch.setattr(api_main, "_open_write", swap_once_then_open)
-    conn = api_main._db_write()
+    # P3: the verification handle blocks replacement on Windows; a swap that
+    # cannot complete must surface as a controlled 503 (never use a mixed file).
+    with pytest.raises(HTTPException) as excinfo:
+        api_main._db_write()
+    assert excinfo.value.status_code in (503, 409)
+    # original database remains intact
+    c = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT name_en FROM digimon WHERE canonical_slug='agumon'").fetchone()[0] == "Swappedmon"
+        assert c.execute("SELECT name_en FROM digimon WHERE canonical_slug='agumon'").fetchone()[0] == "Agumon"
     finally:
-        conn.close()
+        c.close()
 
 
 def test_api_db_read_race_missing_maps_to_503_without_creating(tmp_path, monkeypatch):
@@ -423,5 +429,43 @@ def test_entity_and_derived_relation_writes_share_caller_transaction(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM digimon").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM evolution_edge").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM digimon_relation").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_api_db_write_actual_retry_on_identity_mismatch_real_sqlite(tmp_path, monkeypatch):
+    """A post-open identity mismatch closes the first connection and actually
+    retries with a real second SQLite open; final connection is usable."""
+    db = tmp_path / "db.sqlite"
+    other = tmp_path / "other.sqlite"
+    c = build_fixture_db(db)
+    c.close()
+    c2 = build_fixture_db(other)
+    c2.close()
+    monkeypatch.setenv("DIGIDEX_DB", str(db))
+    real_open = api_main._open_write
+    real_fstat = api_main.os.fstat
+    other_stat = other.stat()
+    state = {"opens": 0, "arm": False}
+
+    def open_wrapper(path):
+        conn = real_open(path)
+        state["opens"] += 1
+        if state["opens"] == 1:
+            state["arm"] = True
+        return conn
+
+    def fstat_wrapper(fd):
+        if state["arm"]:
+            state["arm"] = False
+            return other_stat
+        return real_fstat(fd)
+
+    monkeypatch.setattr(api_main, "_open_write", open_wrapper)
+    monkeypatch.setattr(api_main.os, "fstat", fstat_wrapper)
+    conn = api_main._db_write()
+    try:
+        assert state["opens"] == 2
+        assert conn.execute("SELECT name_en FROM digimon WHERE canonical_slug='agumon'").fetchone()[0] == "Agumon"
     finally:
         conn.close()

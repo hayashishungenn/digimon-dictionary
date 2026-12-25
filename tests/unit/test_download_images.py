@@ -449,3 +449,32 @@ def test_download_all_survives_unreadable_existing_file(tmp_path, monkeypatch):
     )
     assert (done, refused, failed) == (1, 0, 0)
     assert orig_read(local) == make_png(8, 8)
+
+
+def test_local_path_containment_and_forbidden_host_makes_zero_get_calls(tmp_path):
+    from pipeline.core.images import resolve_cached_path
+
+    cache = tmp_path / "images"
+    for url in (
+        "https://digi-api.com/../../secret.png",
+        "https://digi-api.com/sub/../a.png?x=1",
+        "https://digi-api.com/a\\..\\b.png",
+    ):
+        rel = dl._local_path(1, url)
+        assert ".." not in rel and "\\" not in rel and ":" not in rel
+        resolved = resolve_cached_path(cache, rel)
+        assert resolved is not None and cache.resolve() in resolved.resolve().parents
+
+    db = tmp_path / "db.sqlite"
+    _setup_db(db, [(1, "https://digimon.net/cimages/x.jpg")])
+    calls = []
+
+    class RecordingFetcher:
+        def get(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("forbidden URL must never invoke get()")
+        def close(self):
+            pass
+
+    assert dl.download_all(db, fetcher=RecordingFetcher(), cache_root=tmp_path / "c") == (0, 1, 0)
+    assert calls == []

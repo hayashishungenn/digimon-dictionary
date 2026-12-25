@@ -1262,3 +1262,108 @@ def test_images_flag_bypasses_incremental_noop_when_stage_not_ok(env_db, tmp_pat
     assert calls["download"] == 1
     second = read_manifest(manifest_path_for(env_db))
     assert second["image_stage"] == "ok"
+
+
+def test_real_subprocess_interruption_before_publish_preserves_live_evidence(env_db, tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    from pipeline.core.lock import SyncLock, db_lock_path
+    from pipeline.core.manifest import manifest_path_for
+
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+    db_before = env_db.read_bytes()
+    manifest_before = manifest_path_for(env_db).read_bytes()
+    state_path = tmp_path / ".sync_state.json"
+    state_before = state_path.read_bytes()
+    report_before = (reports / "data-quality.json").read_bytes()
+    barrier = tmp_path / "in-fetch"
+    code = (
+        "import os,sys,time\n"
+        "sys.path.insert(0, os.getcwd())\n"
+        "import scripts.sync_data as s\n"
+        "from tests.conftest import _mk\n"
+        "recs=[_mk('agumon','Agumon','アグモン','亚古兽',dapi_id=1)]\n"
+        "class A:\n"
+        "    fetch_report={'raw_completeness': True}\n"
+        "    def fetch(self, fetcher, force=False):\n"
+        "        open(sys.argv[2],'w').write('waiting')\n"
+        "        time.sleep(60)\n"
+        "        return recs\n"
+        "class L:\n"
+        "    def __call__(self, name): return A()\n"
+        "from pathlib import Path\n"
+        "s.run(['--sources','dapi'], loader=L(), reports_dir=Path(sys.argv[3]))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(env_db), str(barrier), str(reports)],
+        cwd=str(Path(__file__).resolve().parents[2]), env={**__import__("os").environ, "DIGIDEX_DB": str(env_db)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+    )
+    try:
+        deadline = time.time() + 20
+        while not barrier.exists():
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=5)
+                raise AssertionError(f"child exited early rc={proc.returncode}: {out} {err}")
+            assert time.time() < deadline, "barrier timeout"
+            time.sleep(0.02)
+        proc.kill()
+        proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode != 0
+    assert env_db.read_bytes() == db_before
+    assert manifest_path_for(env_db).read_bytes() == manifest_before
+    assert state_path.read_bytes() == state_before
+    assert (reports / "data-quality.json").read_bytes() == report_before
+    # OS lock is released after abrupt termination; a fresh sync can proceed
+    with SyncLock(db_lock_path(env_db)):
+        pass
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+
+
+def test_independent_connection_verifies_committed_business_rows_and_no_recovery(env_db, tmp_path, monkeypatch):
+    import sqlite3
+
+    from pipeline.core.sync_state import SyncState
+
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+    # independent connection (not the sync connection) sees committed rows
+    conn = sqlite3.connect(env_db)
+    try:
+        slugs = {r[0] for r in conn.execute("SELECT canonical_slug FROM digimon")}
+    finally:
+        conn.close()
+    assert slugs == {"agumon", "greymon"}
+    # a clean incremental no-op must not invoke state recovery
+    def fail_reconcile(self, *a, **k):
+        raise AssertionError("recovery must not run for a clean committed baseline")
+    monkeypatch.setattr(SyncState, "reconcile_from_db", fail_reconcile)
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+
+
+def test_failed_source_preserves_manifest_state_and_report_bytes(env_db, tmp_path):
+    from pipeline.core.manifest import manifest_path_for
+
+    loader = make_loader({"dapi": (SUCCESS_RECORDS, None)})
+    reports = tmp_path / "reports"
+    assert sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=reports) == 0
+    before = {
+        "db": env_db.read_bytes(),
+        "manifest": manifest_path_for(env_db).read_bytes(),
+        "state": (tmp_path / ".sync_state.json").read_bytes(),
+        "report": (reports / "data-quality.json").read_bytes(),
+    }
+    failing = make_loader({"dapi": (SUCCESS_RECORDS, RuntimeError("source down"))})
+    assert sync_data.run(["--sources", "dapi"], loader=failing, reports_dir=reports) != 0
+    assert env_db.read_bytes() == before["db"]
+    assert manifest_path_for(env_db).read_bytes() == before["manifest"]
+    assert (tmp_path / ".sync_state.json").read_bytes() == before["state"]
+    assert (reports / "data-quality.json").read_bytes() == before["report"]

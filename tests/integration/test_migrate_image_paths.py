@@ -393,3 +393,78 @@ def test_shared_legacy_file_maps_both_rows_to_the_renamed_file(tmp_path):
         assert r["local_path"] == expected
     assert (cache_root / expected).is_file()
     assert not (cache_root / "shared.png").exists()  # renamed once
+
+
+def _db_dump(db: Path) -> list[str]:
+    import sqlite3 as _sq
+
+    c = _sq.connect(db)
+    try:
+        return list(c.iterdump())
+    finally:
+        c.close()
+
+
+def _tree_hashes(root: Path) -> dict[str, str]:
+    import hashlib
+
+    return {
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*")) if p.is_file()
+    } if root.exists() else {}
+
+
+def test_repeated_migration_compares_thumbnail_bytes_manifest_and_backups(tmp_path):
+    db = tmp_path / "digidex.sqlite"
+    cache_root = tmp_path / "images"
+    url = "https://digi-api.com/x/a.png"
+    png = _real_png(64, 48)
+    _make_db(
+        db, cache_root,
+        [{"digimon_id": 1, "remote_url": url,
+          "local_path": rf"{LEGACY_ROOT}\digi_00001_A.png"}],
+        main_files={"digi_00001_A.png": png},
+    )
+    assert _migrate(tmp_path, db, cache_root) == 0
+    rows1 = [tuple(r) for r in _image_rows(db)]
+    dump1 = _db_dump(db)
+    tree1 = _tree_hashes(cache_root)
+    thumb1 = (cache_root / "thumbs" / "digi_00001.png").read_bytes()
+    manifest1 = (cache_root / "thumbs" / "manifest.json").read_bytes()
+    backups1 = sorted(p.name for p in (tmp_path / "backups").iterdir())
+    assert len(backups1) == 1
+
+    assert _migrate(tmp_path, db, cache_root) == 0
+    assert [tuple(r) for r in _image_rows(db)] == rows1
+    assert _db_dump(db) == dump1
+    assert _tree_hashes(cache_root) == tree1
+    assert (cache_root / "thumbs" / "digi_00001.png").read_bytes() == thumb1
+    assert (cache_root / "thumbs" / "manifest.json").read_bytes() == manifest1
+    backups2 = sorted(p.name for p in (tmp_path / "backups").iterdir())
+    assert len(backups2) == 2 and set(backups1) < set(backups2)
+
+
+def test_migration_backup_failure_preserves_all_db_records_files_and_lock(tmp_path, monkeypatch):
+    from pipeline.core.lock import SyncLock, db_lock_path
+
+    db = tmp_path / "digidex.sqlite"
+    cache_root = tmp_path / "images"
+    url = "https://digi-api.com/x/a.png"
+    _make_db(
+        db, cache_root,
+        [{"digimon_id": 1, "remote_url": url,
+          "local_path": rf"{LEGACY_ROOT}\digi_00001_A.png"}],
+        main_files={"digi_00001_A.png": _real_png(64, 48)},
+    )
+    dump_before = _db_dump(db)
+    tree_before = _tree_hashes(cache_root)
+    def fail_backup(**kwargs):
+        raise OSError("simulated backup failure")
+    monkeypatch.setattr(migrate, "create_backup", fail_backup)
+    assert _migrate(tmp_path, db, cache_root) == 1
+    assert _db_dump(db) == dump_before
+    assert _tree_hashes(cache_root) == tree_before
+    assert not (tmp_path / "backups").exists()
+    # lock was released after failure
+    with SyncLock(db_lock_path(db)):
+        pass

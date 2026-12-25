@@ -446,6 +446,11 @@ def test_ensure_type_reselects_id_after_ignored_insert(tmp_path):
     conn.commit()
     id_a = conn.execute("SELECT id FROM type WHERE name='A'").fetchone()["id"]
     assert id_a != id_b
+    # establish a stale lastrowid different from the target id
+    conn.execute("INSERT INTO type(name) VALUES('C')")
+    conn.commit()
+    stale_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    assert stale_id != id_a
 
     class RaceConn:
         """Simulates a missed SELECT right before INSERT OR IGNORE is ignored."""
@@ -453,6 +458,8 @@ def test_ensure_type_reselects_id_after_ignored_insert(tmp_path):
         def __init__(self, real):
             self._real = real
             self._missed = False
+            self.insert_rowcount = None
+            self.insert_lastrowid = None
 
         def execute(self, sql, *args, **kwargs):
             target = None
@@ -462,7 +469,11 @@ def test_ensure_type_reselects_id_after_ignored_insert(tmp_path):
             if "SELECT id FROM type WHERE name" in str(sql) and target == "A" and not self._missed:
                 self._missed = True
                 return _EmptyCursor()
-            return self._real.execute(sql, *args, **kwargs)
+            cur = self._real.execute(sql, *args, **kwargs)
+            if "INSERT OR IGNORE INTO type" in str(sql):
+                self.insert_rowcount = cur.rowcount
+                self.insert_lastrowid = cur.lastrowid
+            return cur
 
     class _EmptyCursor:
         def fetchone(self):
@@ -474,4 +485,89 @@ def test_ensure_type_reselects_id_after_ignored_insert(tmp_path):
     # Explicit proof the race path fired and the stale id differs from target.
     assert race_conn._missed is True
     assert id_a != id_b
+    # the ignored INSERT actually happened: rowcount 0 and lastrowid is stale
+    assert race_conn.insert_rowcount == 0
+    assert race_conn.insert_lastrowid == stale_id != id_a
     conn.close()
+
+
+def test_304_never_returns_oversized_cached_copy(tmp_path):
+    url = "https://example.test/big-304"
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, content=b"B" * 200, headers={"etag": '"big"'})
+        return httpx.Response(304, headers={"etag": '"big"'})
+
+    f = _fetcher(handler, cache_dir=tmp_path)
+    try:
+        assert len(f.get(url).content) == 200
+        with pytest.raises(httpx.HTTPError, match="exceeds limit|without a valid cached"):
+            f.get(url, use_cache=False, max_bytes=100)
+        # cache hit path also rejects
+        with pytest.raises(httpx.HTTPError, match="cached response.*exceeds limit"):
+            f.get(url, max_bytes=100)
+    finally:
+        f.close()
+
+
+def test_chunked_cap_consumes_bounded_chunks_and_closes_stream():
+    state = {"yielded": 0, "closed": False, "resp": None}
+
+    def chunks():
+        try:
+            for _ in range(100):
+                state["yielded"] += 1
+                yield b"z" * 64
+        finally:
+            state["closed"] = True
+
+    def handler(req):
+        r = httpx.Response(200, content=chunks(), headers={})
+        state["resp"] = r
+        return r
+
+    f = _fetcher(handler, cache_dir=None)
+    try:
+        with pytest.raises(httpx.HTTPError, match="exceeds limit"):
+            f.get("https://a.test/chunked2", max_bytes=200)
+    finally:
+        f.close()
+    assert state["yielded"] <= 4
+    assert state["closed"] is True
+    assert state["resp"].is_closed is True
+
+
+def test_oversized_cached_image_no_residue_and_old_valid_file_unchanged(tmp_path, monkeypatch):
+    import sqlite3
+    from io import BytesIO
+
+    from PIL import Image
+
+    from tests.unit.test_p3_image_cache_safety import _setup_db
+
+    db = tmp_path / "db.sqlite"
+    _setup_db(db)
+    c = sqlite3.connect(db)
+    c.execute("DROP TRIGGER fail_upd")
+    c.commit()
+    c.close()
+    cache = tmp_path / "images"
+    url = "https://digi-api.com/a.png"
+    local = cache / dl._local_path(1, url)
+    local.parent.mkdir(parents=True)
+    buf = BytesIO()
+    Image.new("RGB", (12, 12), (255, 0, 0)).save(buf, format="PNG")
+    old = buf.getvalue()
+    local.write_bytes(old)
+    monkeypatch.setattr(dl, "MAX_IMAGE_BYTES", max(1, len(old) - 1))
+    # cached file is too large for the configured cap -> not trusted; fetch fails
+    class Fail:
+        def get(self, *a, **k):
+            raise OSError("network down")
+        def close(self): pass
+    assert dl.download_all(db, fetcher=Fail(), cache_root=cache) == (0, 0, 1)
+    assert local.read_bytes() == old
+    assert not list(cache.rglob("*.tmp")) and not list(cache.rglob("*.old"))

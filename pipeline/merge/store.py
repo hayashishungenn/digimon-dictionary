@@ -200,8 +200,35 @@ class CanonicalStore:
         )
         existing_id = self._keyless_skill_ids.get(sig)
         if existing_id is not None:
-            self._merge_skill_row(existing_id, s)
-            return existing_id
+            row = self.conn.execute(
+                "SELECT id FROM skill WHERE id=? AND match_key IS NULL", [existing_id]
+            ).fetchone()
+            if row is not None:
+                self._merge_skill_row(existing_id, s)
+                return existing_id
+            # transaction was rolled back: cache entry is stale
+            self._keyless_skill_ids.pop(sig, None)
+        # cross-Store idempotency: look up an identical keyless skill in the DB
+        names = sig[1]
+        descriptions = sig[2]
+        db_row = self.conn.execute(
+            """SELECT id FROM skill
+               WHERE match_key IS NULL
+                 AND TRIM(COALESCE(source, '')) = ?
+                 AND TRIM(COALESCE(name_zh_cn, '')) = ?
+                 AND TRIM(COALESCE(name_en, '')) = ?
+                 AND TRIM(COALESCE(name_ja, '')) = ?
+                 AND TRIM(COALESCE(description_zh_cn, '')) = ?
+                 AND TRIM(COALESCE(description_en, '')) = ?
+                 AND TRIM(COALESCE(description_ja, '')) = ?
+               ORDER BY id LIMIT 1""",
+            [sig[0], names[0], names[1], names[2],
+             descriptions[0], descriptions[1], descriptions[2]],
+        ).fetchone()
+        if db_row is not None:
+            self._keyless_skill_ids[sig] = db_row["id"]
+            self._merge_skill_row(db_row["id"], s)
+            return db_row["id"]
         cur = self.conn.execute(
             "INSERT INTO skill(match_key, name_zh_cn, name_en, name_ja, "
             "description_zh_cn, description_en, description_ja, source) "
@@ -331,8 +358,20 @@ class CanonicalStore:
                 put(col, "conflict", [r.source for r in raw_sources],
                     f"unresolved source disagreement (raw values: {raw_values[:4]})")
             else:
-                put(col, "no_level", [r.source for r in raw_sources],
-                    f"raw values do not map to a canonical value: {raw_values[:4]}")
+                parser = parse_level if col == "level" else parse_attribute
+                # parseable raw enum values that failed to persist are a sync
+                # failure, not a "no_level" source gap
+                parseable = []
+                for raw in raw_values:
+                    parsed_val = parser(raw)
+                    if str(getattr(parsed_val, "value", parsed_val)) not in ("unknown", ""):
+                        parseable.append(raw)
+                if parseable:
+                    put(col, "sync_failure", [r.source for r in raw_sources],
+                        f"parseable raw values were not persisted: {parseable[:4]}")
+                else:
+                    put(col, "no_level", [r.source for r in raw_sources],
+                        f"raw values do not map to a canonical value: {raw_values[:4]}")
 
         # image
         if row["main_image"]:
@@ -467,20 +506,49 @@ class CanonicalStore:
         timestamp (``fetch_date``/``retrieved_at``). Never fabricate "now"
         when timestamps are absent.
         """
+        from datetime import UTC as _UTC
+        from datetime import datetime as _dt
+
+        def _parse_ts(value: object) -> _dt | None:
+            text = str(value).strip()
+            if not text:
+                return None
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            try:
+                parsed = _dt.fromisoformat(text)
+            except ValueError:
+                try:
+                    parsed = _dt.fromisoformat(text[:10] + "T00:00:00+00:00")
+                except ValueError:
+                    return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=_UTC)
+            return parsed.astimezone(_UTC)
+
+        def _best(stamps: list[object]) -> str | None:
+            raw = [str(x) for x in stamps if x]
+            if not raw:
+                return None
+            parsed = [(dt, val) for val in raw if (dt := _parse_ts(val)) is not None]
+            if parsed:
+                # compare as timezone-aware UTC instants, preserve source text
+                return max(parsed, key=lambda p: p[0])[1]
+            return max(raw)
+
         records = [r for r in entity.records if r]
         update_stamps = [
             r.extra.get("source_last_updated") or r.extra.get("source_updated_at")
             for r in records
         ]
-        update_stamps = [str(s) for s in update_stamps if s]
-        if update_stamps:
-            return max(update_stamps)
+        best_update = _best(update_stamps)
+        if best_update is not None:
+            return best_update
         fetched = [
             r.extra.get("fetch_date") or r.extra.get("retrieved_at")
             for r in records
         ]
-        fetched = [str(s) for s in fetched if s]
-        return max(fetched) if fetched else None
+        return _best(fetched)
 
     # ---- digimon row ------------------------------------------------------
     def _upsert_digimon_row(self, entity: MatchedEntity) -> int:
@@ -518,8 +586,18 @@ class CanonicalStore:
         xab = xab_state is True
         is_official = official_state is True
 
-        level_raw = next((r.level_raw or r.level for r in entity.records if r and (r.level_raw or r.level)), None)
-        attr_raw = next((r.attribute_raw or r.attribute for r in entity.records if r and (r.attribute_raw or r.attribute)), None)
+        def _chosen_raw(cands: list[tuple], choice: dict | None) -> str | None:
+            if not choice or choice.get("value") is None:
+                return None
+            for cand in cands:
+                cv, cs, csid, craw = CanonicalStore._unpack_candidate(cand)
+                if (cv == choice.get("value") and cs == choice.get("source")
+                        and csid == choice.get("source_id")):
+                    return str(craw) if craw is not None else cv
+            return None
+
+        level_raw = _chosen_raw(levels, level_choice)
+        attr_raw = _chosen_raw(attrs, attr_choice)
         level_2 = next((r.extra.get("level_2") for r in entity.records if r.extra.get("level_2")), None)
 
         # external ids
@@ -609,11 +687,15 @@ class CanonicalStore:
             )
             digimon_id = cur.lastrowid
 
-        # provenance for core fields (value_hash = hash of the actual value)
+        # provenance for core fields must hash the ACTUAL persisted values
+        # (UPDATE COALESCE may have kept an existing name from an earlier run).
+        persisted_names = conn.execute(
+            "SELECT name_zh_cn, name_en, name_ja FROM digimon WHERE id = ?", [digimon_id]
+        ).fetchone()
         names_value = {
-            "zh_cn": zh.value if zh else None,
-            "en": en.value if en else None,
-            "ja": ja.value if ja else None,
+            "zh_cn": persisted_names["name_zh_cn"] if persisted_names else None,
+            "en": persisted_names["name_en"] if persisted_names else None,
+            "ja": persisted_names["name_ja"] if persisted_names else None,
         }
         self._prov("digimon", digimon_id, "names", entity, value=names_value)
         self._prov("digimon", digimon_id, "level", entity, value=level_value)
@@ -759,37 +841,52 @@ class CanonicalStore:
             )
 
     def _merge_profiles(self, digimon_id: int, records: list[SourceDigimon]) -> None:
-        """Merge profile text per language by documented source priority."""
+        """Merge profile text per language by source priority.
+
+        A higher-priority wikitext-only profile that cleans to empty does not
+        overwrite an existing/low-priority valid profile. Provenance is kept per
+        language (source + actual persisted value); the shared profile_source
+        columns reflect the highest-priority language actually written.
+        """
+        best_written: tuple[int, str, SourceDigimon] | None = None
         for lang, col in (("zh_cn", "profile_zh_cn"), ("en", "profile_en"), ("ja", "profile_ja")):
-            best: tuple[str, SourceDigimon] | None = None
-            best_prio = -1
-            for r in records:
+            ranked: list[tuple[int, int, str, SourceDigimon]] = []
+            for idx, r in enumerate(records):
+                if not r:
+                    continue
                 text = (r.profile.get(lang) or "").strip()
                 if not text:
                     continue
                 prio = SOURCE_PRIORITY.get(r.source, 0)
-                if prio > best_prio:
-                    best = (text, r)
-                    best_prio = prio
-            if best is None:
-                continue
-            text, rec = best
-            # P1-2: never show raw wikitext to users. If a profile still carries
-            # unresolved {{...}}/[[...]] after cleaning, strip it for the visible
-            # value and preserve the original in the review queue.
-            if "{{" in text or "[[" in text:
-                visible = strip_residual_markup(text)
-                self.conn.execute(
-                    f"UPDATE digimon SET {col}=?, profile_source=?, profile_source_url=? WHERE id=?",
-                    [visible or None, rec.source, rec.extra.get("source_url"), digimon_id],
-                )
-                self._queue_wikitext_review(digimon_id, f"profile_{lang}", text)
-            else:
-                self.conn.execute(
-                    f"UPDATE digimon SET {col}=?, profile_source=?, profile_source_url=? WHERE id=?",
-                    [text, rec.source, rec.extra.get("source_url"), digimon_id],
-                )
-            self._prov("digimon", digimon_id, f"profile_{lang}", rec, value=text)
+                ranked.append((prio, idx, text, r))
+            ranked.sort(key=lambda x: (-x[0], x[1]))
+            chosen: tuple[str, SourceDigimon, int] | None = None
+            for prio, _idx, text, rec in ranked:
+                if "{{" in text or "[[" in text:
+                    self._queue_wikitext_review(digimon_id, f"profile_{lang}", text)
+                    visible = strip_residual_markup(text).strip()
+                else:
+                    visible = text.strip()
+                if visible:
+                    chosen = (visible, rec, prio)
+                    break
+                # cleaned-empty high-priority candidate: keep looking for a
+                # lower-priority or existing valid value instead of writing NULL
+            if chosen is None:
+                continue  # leave existing valid DB value/source untouched
+            visible, rec, prio = chosen
+            self.conn.execute(
+                f"UPDATE digimon SET {col}=? WHERE id=?", [visible, digimon_id]
+            )
+            self._prov("digimon", digimon_id, f"profile_{lang}", rec, value=visible)
+            if best_written is None or prio > best_written[0]:
+                best_written = (prio, rec.source, rec)
+        if best_written is not None:
+            _prio, source, rec = best_written
+            self.conn.execute(
+                "UPDATE digimon SET profile_source=?, profile_source_url=? WHERE id=?",
+                [source, rec.extra.get("source_url"), digimon_id],
+            )
 
     def _cache_dir_signature(self, cache_root: Path) -> tuple | None:
         try:
@@ -850,8 +947,12 @@ class CanonicalStore:
         )
         if not needs_scan and self._image_index is not None:
             rel = self._image_index.get(digimon_id)
-            if rel is not None and (cache_root / rel).is_file():
-                return rel
+            if rel is not None:
+                if (cache_root / rel).is_file():
+                    return rel
+                # indexed file disappeared while directory signature stayed the
+                # same: force a rescan for another valid file with this id
+                needs_scan = True
         if needs_scan:
             try:
                 index = self._scan_image_index(cache_root, to_rel)
@@ -1059,7 +1160,7 @@ class CanonicalStore:
         items = list(distinct.items())  # [(value, {source, source_id, prio})]
         (va, ca), (vb, cb) = items[0], items[1]
         resolution = choice["reason"] if choice else "unresolved"
-        review_status = "review" if (choice and choice["needs_review"]) else "auto"
+        review_status = "review" if (choice is None or choice.get("needs_review")) else "auto"
         candidates_json = full_candidates
         self.conn.execute(
             """INSERT OR IGNORE INTO data_conflict
@@ -1097,8 +1198,9 @@ class CanonicalStore:
         # it must match the index exactly). INSERT OR IGNORE gives the same
         # no-duplicate semantics for this insert-only path.
         self.conn.execute(
-            """INSERT OR IGNORE INTO manual_review_queue(entity_type, entity_id, reason, detail, run_id, fingerprint)
-               VALUES(?,?,?,?,?,?)""",
+            """INSERT INTO manual_review_queue(entity_type, entity_id, reason, detail, run_id, fingerprint)
+               VALUES(?,?,?,?,?,?)
+               ON CONFLICT(fingerprint) WHERE fingerprint IS NOT NULL DO NOTHING""",
             [entity_type, entity_id, reason,
              json.dumps(detail, ensure_ascii=False, default=str),
              self.run_id, fingerprint],
@@ -1107,23 +1209,14 @@ class CanonicalStore:
     # ---- finalize -----------------------------------------------------------
     def rebuild_fts(self) -> None:
         conn = self.conn
-        # contentless FTS5 tables don't allow DELETE — use the 'delete-all' command
-        conn.execute(
-            "INSERT INTO digimon_fts(digimon_fts, rowid, canonical_slug, name_zh_cn, name_en, "
-            "name_ja, name_romanized, name_en_dub, aliases) "
-            "VALUES('delete-all', 0, '', '', '', '', '', '', '')"
-        )
-        # P3: trigram twin is rebuilt alongside the legacy unicode61 table;
-        # either table may be absent on a pre-P3 fixture DB, so guard each.
+        has_main = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='digimon_fts'"
+        ).fetchone() is not None
         has_trg = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='digimon_fts_trg'"
         ).fetchone() is not None
-        if has_trg:
-            conn.execute(
-                "INSERT INTO digimon_fts_trg(digimon_fts_trg, rowid, canonical_slug, name_zh_cn, name_en, "
-                "name_ja, name_romanized, name_en_dub, aliases) "
-                "VALUES('delete-all', 0, '', '', '', '', '', '', '')"
-            )
+        if not has_main and not has_trg:
+            return  # legacy/pre-FTS schema: nothing to rebuild
         rows = conn.execute(
             """SELECT d.id, d.canonical_slug, d.name_zh_cn, d.name_en, d.name_ja,
                       d.name_romanized, d.name_en_dub,
@@ -1136,15 +1229,30 @@ class CanonicalStore:
              r["aliases"] or "")
             for r in rows
         ]
-        conn.executemany(
-            "INSERT INTO digimon_fts(rowid, canonical_slug, name_zh_cn, name_en, name_ja, name_romanized, name_en_dub, aliases) VALUES(?,?,?,?,?,?,?,?)",
-            payload,
-        )
-        if has_trg:
-            conn.executemany(
-                "INSERT INTO digimon_fts_trg(rowid, canonical_slug, name_zh_cn, name_en, name_ja, name_romanized, name_en_dub, aliases) VALUES(?,?,?,?,?,?,?,?)",
-                payload,
-            )
+        conn.execute("SAVEPOINT rebuild_fts")
+        try:
+            for table, exists in (("digimon_fts", has_main), ("digimon_fts_trg", has_trg)):
+                if not exists:
+                    continue
+                # contentless FTS5 tables don't allow DELETE — use delete-all
+                conn.execute(
+                    f"INSERT INTO {table}({table}, rowid, canonical_slug, name_zh_cn, name_en, "
+                    "name_ja, name_romanized, name_en_dub, aliases) "
+                    "VALUES('delete-all', 0, '', '', '', '', '', '', '')"
+                )
+                conn.executemany(
+                    f"INSERT INTO {table}(rowid, canonical_slug, name_zh_cn, name_en, name_ja, "
+                    "name_romanized, name_en_dub, aliases) VALUES(?,?,?,?,?,?,?,?)",
+                    payload,
+                )
+            conn.execute("RELEASE SAVEPOINT rebuild_fts")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT rebuild_fts")
+                conn.execute("RELEASE SAVEPOINT rebuild_fts")
+            except sqlite3.Error:
+                pass
+            raise
 
     def write_snapshot(self, notes: str | None = None) -> dict[str, int]:
         counts = self.conn.execute(

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat as stat_mod
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,8 +19,8 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field, field_validator
 
 from pipeline.core.enums import Attribute, Level
 from pipeline.core.schema import readonly_uri, write_uri
@@ -34,6 +35,13 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "digidex.sqlite
 
 # Local development origins. Never a permanent wildcard — see _cors_origins().
 DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://localhost:4173"]
+
+# Version follows the earliest repository evidence (pyproject/API 0.1.0 in the
+# first commit -> next patch 0.1.1). The internal build number is monotonic and
+# never reset when the semantic version changes (106 = P3 build / repository
+# revision count at this delivery).
+APP_VERSION = "0.1.1"
+BUILD_NUMBER = 106
 
 
 def _db_path() -> Path:
@@ -84,14 +92,27 @@ def _cors_origins() -> list[str]:
 
 
 def _db_file_ready(db: Path) -> bool:
-    """Cheap identity check for API requests: real non-empty SQLite file."""
+    """Identity check for API requests: real SQLite file with minimal business
+    tables (not merely a 16-byte header). Read-only/immutable, no sidecars."""
     try:
         if not db.is_file() or db.stat().st_size < 16:
             return False
         with db.open("rb") as fh:
-            return fh.read(16) == b"SQLite format 3\x00"
+            if fh.read(16) != b"SQLite format 3\x00":
+                return False
     except OSError:
         return False
+    try:
+        conn = sqlite3.connect(readonly_uri(db), uri=True)
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return {"digimon", "snapshot"} <= tables
 
 
 @asynccontextmanager
@@ -100,7 +121,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="DigiDex API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="DigiDex API", version=APP_VERSION, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -170,13 +191,13 @@ def _open_readonly(db: Path) -> _CountingConnection:
 def _open_write(db: Path) -> _CountingConnection:
     # mode=rw (never mode=rwc): a path that vanished between the existence
     # check and connect must fail instead of silently creating an empty DB.
+    # NOTE: journal_mode=WAL is deliberately NOT set here; _db_write sets it
+    # only after binding the opened connection to a verified file handle.
     conn: _CountingConnection | None = None
     try:
         conn = sqlite3.connect(write_uri(db), uri=True, factory=_CountingConnection, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA busy_timeout = 5000")
         return conn
     except BaseException:
@@ -187,6 +208,12 @@ def _open_write(db: Path) -> _CountingConnection:
             except sqlite3.Error:
                 pass
         raise
+
+
+def _configure_write_connection(conn: _CountingConnection) -> None:
+    """Set WAL/synchronous only after the file identity has been verified."""
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
 
 
 def _db() -> Any:
@@ -213,48 +240,82 @@ def _db() -> Any:
 def _db_write() -> Any:
     """Writable connection for the review-resolve endpoint (S1-1).
 
-    The API is otherwise read-only; only a human marking a review item
-    resolved/wontfix writes, and that goes through the pipeline's normal
-    SQLite pragmas (WAL, foreign keys). The target must already exist and be a
-    real SQLite file; it is opened mode=rw so a TOCTOU disappearance can never
-    create an empty database. Lock/missing errors map to 409/503.
+    Binds the SQLite connection to a verified open file handle before running
+    PRAGMA journal_mode=WAL: the handle check verifies the SQLite header and
+    device/inode while holding a read handle (on Windows this also blocks an
+    A->B->A replacement during the open), and WAL is configured only after the
+    check passes. mode=rw never creates a missing DB.
     """
     db = _db_path()
-    # Validate -> open is a race window: bind the verified file identity
-    # (device/inode) to the opened connection and retry if the path was swapped.
     for _attempt in range(2):
         if not db.is_file():
             raise HTTPException(503, "Dataset not synced yet. Run `uv run python scripts/sync_data.py`.")
         if not _db_file_ready(db):
             raise HTTPException(503, "Database file is empty or not a valid SQLite database.")
         try:
-            before = db.stat()
+            fh = open(db, "rb")
         except OSError:
             raise HTTPException(503, "Database is unavailable; retry shortly.") from None
         try:
-            conn = _open_write(db)
-        except sqlite3.Error as exc:
-            msg = str(exc).lower()
-            if "locked" in msg or "busy" in msg:
-                raise HTTPException(409, "Database is busy; retry shortly.") from exc
-            raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
-        try:
-            after = db.stat()
-        except OSError:
             try:
+                fstat = os.fstat(fh.fileno())
+                if not stat_mod.S_ISREG(fstat.st_mode) or fstat.st_size < 16:
+                    raise HTTPException(503, "Database file is empty or not a valid SQLite database.")
+                if fh.read(16) != b"SQLite format 3\x00":
+                    raise HTTPException(503, "Database file is empty or not a valid SQLite database.")
+                before = db.stat()
+            except HTTPException:
+                raise
+            except OSError:
+                raise HTTPException(503, "Database is unavailable; retry shortly.") from None
+            if (before.st_dev, before.st_ino) != (fstat.st_dev, fstat.st_ino):
+                continue
+            try:
+                conn = _open_write(db)
+            except sqlite3.Error as exc:
+                msg = str(exc).lower()
+                if "locked" in msg or "busy" in msg:
+                    raise HTTPException(409, "Database is busy; retry shortly.") from exc
+                raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
+            except OSError:
+                raise HTTPException(503, "Database is unavailable; retry shortly.") from None
+            try:
+                after = db.stat()
+                fstat2 = os.fstat(fh.fileno())
+                if ((after.st_dev, after.st_ino) != (fstat.st_dev, fstat.st_ino)
+                        or (fstat2.st_dev, fstat2.st_ino) != (fstat.st_dev, fstat.st_ino)):
+                    conn.close()
+                    continue
+                # identity confirmed: only now switch journal mode
+                _configure_write_connection(conn)
+                final_stat = db.stat()
+                if (final_stat.st_dev, final_stat.st_ino) != (fstat.st_dev, fstat.st_ino):
+                    conn.close()
+                    continue
+                return conn
+            except HTTPException:
                 conn.close()
-            except sqlite3.Error:
+                raise
+            except sqlite3.Error as exc:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                msg = str(exc).lower()
+                if "locked" in msg or "busy" in msg:
+                    raise HTTPException(409, "Database is busy; retry shortly.") from exc
+                raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
+            except OSError:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                raise HTTPException(503, "Database is unavailable; retry shortly.") from None
+        finally:
+            try:
+                fh.close()
+            except OSError:
                 pass
-            raise HTTPException(503, "Database is unavailable; retry shortly.") from None
-        if (
-            getattr(before, "st_dev", None) == getattr(after, "st_dev", None)
-            and getattr(before, "st_ino", None) == getattr(after, "st_ino", None)
-        ):
-            return conn
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
     raise HTTPException(503, "Database file changed during open; retry shortly.")
 
 
@@ -280,6 +341,10 @@ def _parse_id_tokens(ids: str, *, limit: int = 500) -> list[int]:
     Invalid tokens are dropped (P2-04); parsing stops once `limit` valid ids are
     collected so a huge input string is never fully materialized.
     """
+    if len(ids) > 8192:
+        raise ValueError("ids parameter is too long")
+    if ids.count(",") > 2000:
+        raise ValueError("ids parameter has too many comma-separated entries")
     out: list[int] = []
     for token in ids.split(","):
         text = token.strip()
@@ -312,14 +377,23 @@ _IMAGE_MEDIA_TYPES = frozenset({
 
 
 def _safe_remote_image_url(url: str | None) -> bool:
-    """Only http(s) URLs with a host may be used as an image redirect target."""
+    """Only http(s) URLs with a real host and valid port may redirect."""
     if not url:
         return False
     try:
         parsed = urlparse(url.strip())
     except ValueError:
         return False
-    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or (1 <= port <= 65535)
 
 
 def _thumb_servable(item: dict[str, Any]) -> str | None:
@@ -332,6 +406,54 @@ def _thumb_servable(item: dict[str, Any]) -> str | None:
     if item.get("thumbnail"):
         return f"/api/images/{item['id']}/thumbnail"
     return None
+
+
+_CACHEABLE_LICENSE_NOTES = frozenset({
+    "cc-by", "cc-by-sa", "cc-by-sa-3.0", "cc-by-sa-4.0", "cc-by-3.0", "cc-by-4.0",
+    "cc0", "public domain", "public-domain", "mit", "bsd", "licensed", "authorized",
+    "confirmed", "verified", "approved", "explicit permission", "explicit-permission",
+    "permission granted", "permission-granted", "owner-authorized", "owner authorized",
+})
+
+
+def _license_allows_cache(note: str | None) -> bool:
+    """Explicit authorization whitelist (fail-closed: pending/not authorized/
+    unknown/empty never get a 24h cache)."""
+    norm = " ".join((note or "").strip().lower().split())
+    if not norm:
+        return False
+    if norm in _CACHEABLE_LICENSE_NOTES:
+        return True
+    return norm.startswith(("cc-by-", "cc-by-sa-", "cc0-", "public-domain-"))
+
+
+def _begin_read_snapshot(conn: sqlite3.Connection) -> None:
+    """Start one explicit read transaction so list/count/ETag share a snapshot."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+
+
+def _local_image_response(path: Path, media_type: str, headers: dict[str, str]) -> Response | None:
+    """Read a local image safely and return a Response, or None when the file
+    disappeared/changed/was unreadable (caller maps to a controlled error)."""
+    try:
+        before = path.lstat()
+    except OSError:
+        return None
+    if stat_mod.S_ISLNK(before.st_mode) or not stat_mod.S_ISREG(before.st_mode):
+        return None
+    try:
+        with path.open("rb") as fh:
+            after = os.fstat(fh.fileno())
+            if ((after.st_dev, after.st_ino, after.st_size)
+                    != (before.st_dev, before.st_ino, before.st_size)):
+                return None
+            data = fh.read()
+    except OSError:
+        return None
+    if len(data) != before.st_size:
+        return None
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 # image types the /api/images/{ident}/{kind} endpoint serves.
@@ -361,6 +483,8 @@ def health() -> dict[str, Any]:
         "ok": True,
         "db_ready": _db_file_ready(_db_path()),
         "service": "digidex-api",
+        "version": APP_VERSION,
+        "build": BUILD_NUMBER,
     }
 
 
@@ -368,6 +492,7 @@ def health() -> dict[str, Any]:
 def meta(request: Request) -> Response:
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         body = {
             "snapshot": queries.get_snapshot(conn),
             "counts": queries.get_counts(conn),
@@ -410,6 +535,7 @@ def list_digimon(
     _validate_filter_enum(attribute, _ATTRIBUTE_VALUES, "attribute")
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         items = queries.list_digimon(
             conn,
             level=level,
@@ -451,9 +577,13 @@ def digimon_by_ids(ids: str = Query(..., description="comma-separated digimon id
     """
     # ASCII-only digit tokens, length/range-bounded so huge ids can never crash
     # int() or SQLite binding; parsing stops after 500 valid ids (P2-04 / D3).
-    id_list = _parse_id_tokens(ids, limit=500)
+    try:
+        id_list = _parse_id_tokens(ids, limit=500)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         items = queries.list_by_ids(conn, id_list)
         for it in items:
             it["thumbnail"] = _thumb_servable(it)
@@ -470,6 +600,7 @@ def digimon_detail(
 ) -> Response:
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         base = queries.get_digimon(conn, ident)
         if not base:
             raise HTTPException(404, f"Unknown digimon: {ident}")
@@ -530,6 +661,7 @@ def digimon_evolution(ident: str, request: Request, depth: int = Query(default=1
     and marked ``truncated`` — never returned in full."""
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         base = queries.get_digimon(conn, ident)
         if not base:
             raise HTTPException(404, f"Unknown digimon: {ident}")
@@ -595,6 +727,14 @@ class ResolveReviewRequest(BaseModel):
     status: str = Field(pattern="^(resolved|wontfix)$")
     note: str = Field(min_length=1, description="explanation — wontfix ≠ fact verified")
 
+    @field_validator("note")
+    @classmethod
+    def _note_nonblank(cls, value: str) -> str:
+        stripped = value.strip()
+        if len(stripped) < 1:
+            raise ValueError("a resolution note is required")
+        return stripped
+
 
 @app.get("/api/review")
 def list_review(
@@ -607,6 +747,7 @@ def list_review(
 ) -> dict[str, Any]:
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         items = queries.list_review_items(
             conn, status=status, entity_type=entity_type, q=q,
             category=category, limit=limit, offset=offset,
@@ -623,6 +764,7 @@ def list_review(
 def review_stats() -> dict[str, Any]:
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         return queries.review_stats(conn)
     finally:
         conn.close()
@@ -642,18 +784,17 @@ def review_export(
     EXPORT_CAP = 10_000
     conn = _db()
     try:
-        total = queries.count_review_items(
+        _begin_read_snapshot(conn)
+        items = queries.list_review_items(
             conn, status=status, entity_type=entity_type, q=q, category=category,
+            limit=EXPORT_CAP + 1,
         )
-        if total > EXPORT_CAP:
+        if len(items) > EXPORT_CAP:
             raise HTTPException(
                 413,
-                f"review queue export would be {total} rows (cap {EXPORT_CAP}); "
+                f"review queue export exceeds cap {EXPORT_CAP}; "
                 "narrow the filter (status/entity-type/q) or raise EXPORT_CAP",
             )
-        items = queries.list_review_items(
-            conn, status=status, entity_type=entity_type, q=q, category=category, limit=EXPORT_CAP,
-        )
         if format == "csv":
             import csv as _csv
             import io as _io
@@ -712,11 +853,20 @@ def resolve_review(review_id: int, body: ResolveReviewRequest) -> dict[str, Any]
             # The write changed the published DB bytes; refresh the manifest +
             # report db_sha so diagnose/publish gates keep describing the live DB
             # (a failure here does not undo the committed human decision).
+            hash_refreshed = True
             try:
                 stamp_db_hash(db)
             except (OSError, ValueError) as exc:
-                logger.warning("review resolve committed but hash refresh failed: %s", exc)
-            return row
+                hash_refreshed = False
+                logger.error(
+                    "review resolve committed but manifest/report hash refresh failed: %s",
+                    exc,
+                )
+            result = dict(row)
+            result["hash_refreshed"] = hash_refreshed
+            if not hash_refreshed:
+                result["hash_warning"] = "manifest/report hashes are stale; re-run diagnose/backup refresh"
+            return result
     except SyncLockError:
         raise HTTPException(409, "a sync is in progress; retry after it finishes") from None
 
@@ -726,67 +876,76 @@ def resolve_review(review_id: int, body: ResolveReviewRequest) -> dict[str, Any]
 # --------------------------------------------------------------------------
 @app.get("/api/images/{ident}/{kind}")
 def digimon_image(ident: str, kind: str):
-    """Serve a digimon's cached image.
-
-    ``kind`` is ``main_image`` or ``thumbnail``. The local cache under
-    data/images/ is served when present; otherwise the request redirects to the
-    source URL (the browser loads it); a digimon with no image at all returns
-    404, and the frontend renders a placeholder with its data/source status.
-    """
+    """Serve a digimon's cached image with safe license/thumbnail fallback."""
     if kind not in _IMAGE_KINDS:
         raise HTTPException(400, "kind must be main_image or thumbnail")
     from pipeline.core.images import image_cache_root, resolve_cached_path
 
     conn = _db()
     try:
+        _begin_read_snapshot(conn)
         base = queries.get_digimon(conn, ident)
         if not base:
             raise HTTPException(404, f"Unknown digimon: {ident}")
         digimon_id = base["id"]
-        row = conn.execute(
-            """SELECT remote_url, local_path, download_status, content_type, license_note
-               FROM digimon_image WHERE digimon_id=? AND image_type=?
-               ORDER BY id LIMIT 1""",
-            [digimon_id, kind],
-        ).fetchone()
-        if row is None:
-            # no image of the requested type — fall back to the main art
-            row = conn.execute(
-                """SELECT remote_url, local_path, download_status, content_type, license_note
-                   FROM digimon_image WHERE digimon_id=? AND image_type='main_image'
-                   ORDER BY id LIMIT 1""",
+        select_cols = """remote_url, local_path, download_status, content_type, license_note"""
+        thumb_row = None
+        if kind == "thumbnail":
+            thumb_row = conn.execute(
+                f"""SELECT {select_cols} FROM digimon_image
+                    WHERE digimon_id=? AND image_type='thumbnail' ORDER BY id LIMIT 1""",
                 [digimon_id],
             ).fetchone()
-            if row is None:
-                raise HTTPException(404, "no image for this digimon")
+        main_row = conn.execute(
+            f"""SELECT {select_cols} FROM digimon_image
+                WHERE digimon_id=? AND image_type='main_image' ORDER BY id LIMIT 1""",
+            [digimon_id],
+        ).fetchone()
+        row = thumb_row if (kind == "thumbnail" and thumb_row is not None) else main_row
+        if row is None:
+            raise HTTPException(404, "no image for this digimon")
         license_note = (row["license_note"] or "").strip() if "license_note" in row.keys() else ""
-        _confirmed = bool(license_note) and license_note.lower() not in ("unknown", "unverified", "none")
-        if _confirmed:
+        if _license_allows_cache(license_note):
             _img_headers = {"Cache-Control": "private, max-age=86400"}
         else:
             _img_headers = {"Cache-Control": "no-store"}
-        local = row["local_path"]
-        if local:
-            # P0-1: resolve against the cache root derived from THIS db (never
-            # CWD, never config.IMAGES_DIR) and enforce containment. A stale
-            # legacy absolute path is rebased when it maps under the root.
-            cache_root = image_cache_root(_db_path())
+        cache_root = image_cache_root(_db_path())
+
+        def _existing_local(rec) -> Path | None:
+            local = rec["local_path"]
+            if not local:
+                return None
             path = resolve_cached_path(cache_root, local)
             if path is not None and path.is_file():
-                media_base = (row["content_type"] or "").split(";")[0].strip().lower()
-                if media_base in _IMAGE_MEDIA_TYPES:
-                    headers = {**_img_headers, "X-Content-Type-Options": "nosniff"}
-                    return FileResponse(path, media_type=media_base, headers=headers)
-                # Unknown/unsafe MIME (e.g. text/html, image/svg+xml): never render
-                # inline; serve as an opaque attachment with nosniff.
+                return path
+            return None
+
+        path = _existing_local(row)
+        # thumbnail record exists but its file is missing: fall back to main
+        if kind == "thumbnail" and path is None and main_row is not None:
+            row = main_row
+            license_note = (row["license_note"] or "").strip() if "license_note" in row.keys() else ""
+            _img_headers = ({"Cache-Control": "private, max-age=86400"}
+                            if _license_allows_cache(license_note)
+                            else {"Cache-Control": "no-store"})
+            path = _existing_local(row)
+        if path is not None:
+            media_base = (row["content_type"] or "").split(";")[0].strip().lower()
+            if media_base in _IMAGE_MEDIA_TYPES:
+                headers = {**_img_headers, "X-Content-Type-Options": "nosniff"}
+                resp = _local_image_response(path, media_base, headers)
+            else:
                 headers = {
                     **_img_headers,
                     "X-Content-Type-Options": "nosniff",
                     "Content-Disposition": 'attachment; filename="image.bin"',
                 }
-                return FileResponse(path, media_type="application/octet-stream", headers=headers)
+                resp = _local_image_response(path, "application/octet-stream", headers)
+            if resp is not None:
+                return resp
+            # file vanished/changed between lookup and read: controlled error
+            raise HTTPException(404, "image file is unavailable")
         if _safe_remote_image_url(row["remote_url"]):
-            # local cache missing (e.g. not yet downloaded) — load the source URL
             headers = {**_img_headers, "X-Content-Type-Options": "nosniff"}
             return RedirectResponse(row["remote_url"], headers=headers)
         raise HTTPException(404, "image not available")
