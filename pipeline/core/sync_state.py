@@ -82,11 +82,11 @@ class SyncState:
             conn.row_factory = sqlite3.Row
             try:
                 run = conn.execute(
-                    """SELECT run_id, sources FROM sync_run
-                       WHERE status = 'ok'
-                       ORDER BY run_id DESC LIMIT 1"""
+                    """SELECT run_id, sources, status FROM sync_run
+                       ORDER BY (started_at IS NULL), started_at DESC, run_id DESC
+                       LIMIT 1"""
                 ).fetchone()
-                if run is None:
+                if run is None or run["status"] != "ok":
                     return False
                 # A completed publish that is explicitly NOT an incremental
                 # baseline (e.g. a partial source-subset publish) must never seed

@@ -106,6 +106,22 @@ def _skill_match_key(s: SourceSkill) -> str:
     return ""
 
 
+def _tri_state(values) -> bool | None:
+    """Distinguish True / explicit False / unknown (all None).
+
+    Only explicit booleans count: a truthy non-boolean string is not proof of
+    True, and an absent/None value is unknown rather than False.
+    """
+    known = [v for v in values if v is not None]
+    if not known:
+        return None
+    if any(v is True for v in known):
+        return True
+    if any(v is False for v in known):
+        return False
+    return None
+
+
 class CanonicalStore:
     def __init__(self, conn: sqlite3.Connection, *, run_id: str | None = None) -> None:
         self.conn = conn
@@ -115,6 +131,8 @@ class CanonicalStore:
         # globbing the whole cache root for every entity (O(N*M) -> O(M+N)).
         self._image_index: dict[int, str] | None = None
         self._image_cache_root: Path | None = None
+        self._image_index_sig: tuple | None = None
+        self._keyless_skill_ids: dict[tuple, int] = {}
 
     # ------------------------------------------------------------------ helpers
     def _lookup_type(self, name: str) -> int | None:
@@ -172,11 +190,29 @@ class CanonicalStore:
                 ],
             )
             return cur.lastrowid
-        # No reliable key: create anyway (orphan skills are flagged in validation).
-        cur = self.conn.execute(
-            "INSERT INTO skill(name_zh_cn, name_en, name_ja, source) VALUES(?,?,?,?)",
-            [s.names.get("zh_cn"), s.names.get("en"), s.names.get("ja"), s.source],
+        # No reliable key: keep descriptions and dedupe identical keyless
+        # records within this store (they would otherwise be inserted once per
+        # source record/entity, creating orphan duplicates).
+        sig = (
+            s.source or "",
+            tuple((s.names.get(lang) or "").strip() for lang in ("zh_cn", "en", "ja")),
+            tuple((s.descriptions.get(lang) or "").strip() for lang in ("zh_cn", "en", "ja")),
         )
+        existing_id = self._keyless_skill_ids.get(sig)
+        if existing_id is not None:
+            self._merge_skill_row(existing_id, s)
+            return existing_id
+        cur = self.conn.execute(
+            "INSERT INTO skill(match_key, name_zh_cn, name_en, name_ja, "
+            "description_zh_cn, description_en, description_ja, source) "
+            "VALUES(NULL, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                s.names.get("zh_cn"), s.names.get("en"), s.names.get("ja"),
+                s.descriptions.get("zh_cn"), s.descriptions.get("en"),
+                s.descriptions.get("ja"), s.source,
+            ],
+        )
+        self._keyless_skill_ids[sig] = cur.lastrowid
         return cur.lastrowid
 
     def _merge_skill_row(self, skill_id: int, s: SourceSkill) -> None:
@@ -351,38 +387,63 @@ class CanonicalStore:
 
     # ---- canonical value selection (documented source priority) ------------
     @staticmethod
-    def _field_candidates(entity: MatchedEntity, raw_fn: Callable[[SourceDigimon], str]) -> list[tuple[str, str, str]]:
-        """[(canonical_value, source, source_id), ...] for a world-view field."""
-        out: list[tuple[str, str, str]] = []
+    def _field_candidates(entity: MatchedEntity, raw_fn: Callable[[SourceDigimon], str],
+                          raw_value_fn: Callable[[SourceDigimon], str | None] | None = None
+                          ) -> list[tuple]:
+        """[(canonical_value, source, source_id[, raw_value]), ...]."""
+        out: list[tuple] = []
         for r in entity.records:
             if not r:
                 continue
             raw = raw_fn(r)
             if not raw:
                 continue
-            out.append((raw, r.source, r.source_id))
+            entry = (raw, r.source, r.source_id)
+            if raw_value_fn is not None:
+                entry = (*entry, raw_value_fn(r))
+            out.append(entry)
         return out
 
     @staticmethod
-    def _pick_canonical(candidates: list[tuple[str, str, str]], default: str = "unknown"):
+    def _unpack_candidate(c: tuple) -> tuple[str, str, str, str | None]:
+        if len(c) >= 4:
+            return c[0], c[1], c[2], c[3]
+        return c[0], c[1], c[2], None
+
+    @staticmethod
+    def _pick_canonical(candidates: list[tuple], default: str = "unknown"):
         """Pick the canonical value by SOURCE_PRIORITY (never input order).
 
-        Returns ``(value, choice)``. ``choice`` is None when there is no
-        concrete value, otherwise a dict with value/source/source_id/candidates/
-        reason/needs_review. A tie between distinct values at the same top
-        priority is left unresolved (needs_review=True) rather than guessed.
+        Returns ``(value, choice)``. Every source candidate (including raw
+        source value and priority) is kept in traceable order; a tie between
+        distinct values at the same top priority is left unresolved.
         """
-        concrete = [(v, s, sid) for v, s, sid in candidates if v and v != "unknown"]
+        concrete = [c for c in candidates if c and c[0] and c[0] != "unknown"]
         if not concrete:
             return default, None
+        parsed = []
+        for c in concrete:
+            v, s, sid, raw_val = CanonicalStore._unpack_candidate(c)
+            parsed.append((v, s, sid, raw_val))
         ranked: dict[str, dict[str, Any]] = {}
-        for v, s, sid in concrete:
+        for v, s, sid, _raw_val in parsed:
             prio = SOURCE_PRIORITY.get(s, 0)
             if v not in ranked or prio > ranked[v]["prio"]:
                 ranked[v] = {"prio": prio, "source": s, "source_id": sid}
         top_prio = max(r["prio"] for r in ranked.values())
         top_values = [v for v, r in ranked.items() if r["prio"] == top_prio]
-        candidates_json = [{"value": v, "source": s, "source_id": sid} for v, s, sid in concrete]
+        chosen_v = top_values[0] if len(top_values) == 1 else None
+        candidates_json = []
+        for v, s, sid, raw_val in parsed:
+            item: dict[str, Any] = {
+                "value": v, "source": s, "source_id": sid,
+                "priority": SOURCE_PRIORITY.get(s, 0),
+            }
+            if raw_val is not None:
+                item["raw"] = raw_val
+            if chosen_v is not None and v == chosen_v and SOURCE_PRIORITY.get(s, 0) == top_prio:
+                item["selected"] = True
+            candidates_json.append(item)
         if len(top_values) > 1:
             reason = f"equal source priority {top_prio} between {sorted(top_values)}; manual review required"
             return default, {
@@ -397,20 +458,29 @@ class CanonicalStore:
         }
 
     @staticmethod
-    def _source_last_updated(entity: MatchedEntity) -> str:
-        """Best source timestamp across records; falls back to retrieved_at.
+    def _source_last_updated(entity: MatchedEntity) -> str | None:
+        """Source-reported update time, else actual fetch time, else None.
 
-        A real source-provided update time is never blindly overwritten with
-        the current clock. When the source does not report its own timestamp,
-        the fetch time (retrieved_at) is used instead.
+        Source update time and fetch/retrieval time are different facts:
+        prefer ``source_last_updated``/``source_updated_at``; only when no
+        record carries a source timestamp fall back to a real recorded fetch
+        timestamp (``fetch_date``/``retrieved_at``). Never fabricate "now"
+        when timestamps are absent.
         """
-        stamps = [
+        records = [r for r in entity.records if r]
+        update_stamps = [
             r.extra.get("source_last_updated") or r.extra.get("source_updated_at")
-            or r.extra.get("fetch_date")
-            for r in entity.records if r
+            for r in records
         ]
-        stamps = [s for s in stamps if s]
-        return max(stamps) if stamps else _now()
+        update_stamps = [str(s) for s in update_stamps if s]
+        if update_stamps:
+            return max(update_stamps)
+        fetched = [
+            r.extra.get("fetch_date") or r.extra.get("retrieved_at")
+            for r in records
+        ]
+        fetched = [str(s) for s in fetched if s]
+        return max(fetched) if fetched else None
 
     # ---- digimon row ------------------------------------------------------
     def _upsert_digimon_row(self, entity: MatchedEntity) -> int:
@@ -431,16 +501,22 @@ class CanonicalStore:
         # canonical world-view values selected by documented source priority;
         # every candidate and its real source/source_id is kept for auditing.
         levels = self._field_candidates(
-            entity, lambda r: parse_level(r.level_raw or r.level).value
+            entity, lambda r: parse_level(r.level_raw or r.level).value,
+            lambda r: r.level_raw or r.level,
         )
         attrs = self._field_candidates(
-            entity, lambda r: parse_attribute(r.attribute_raw or r.attribute).value
+            entity, lambda r: parse_attribute(r.attribute_raw or r.attribute).value,
+            lambda r: r.attribute_raw or r.attribute,
         )
         level_value, level_choice = self._pick_canonical(levels)
         attr_value, attr_choice = self._pick_canonical(attrs)
 
-        xab = any(r.x_antibody for r in entity.records if r.x_antibody is not None)
-        is_official = any(r.is_official is True for r in entity.records if r.is_official is not None)
+        xab_state = _tri_state(r.x_antibody for r in entity.records if r)
+        official_state = _tri_state(r.is_official for r in entity.records if r)
+        # columns remain backward-compatible booleans (only explicit True is 1);
+        # the tri-state (None=unknown / False / True) is kept in provenance.
+        xab = xab_state is True
+        is_official = official_state is True
 
         level_raw = next((r.level_raw or r.level for r in entity.records if r and (r.level_raw or r.level)), None)
         attr_raw = next((r.attribute_raw or r.attribute for r in entity.records if r and (r.attribute_raw or r.attribute)), None)
@@ -542,7 +618,8 @@ class CanonicalStore:
         self._prov("digimon", digimon_id, "names", entity, value=names_value)
         self._prov("digimon", digimon_id, "level", entity, value=level_value)
         self._prov("digimon", digimon_id, "attribute", entity, value=attr_value)
-        self._prov("digimon", digimon_id, "is_official_reference", entity, value=is_official)
+        self._prov("digimon", digimon_id, "is_official_reference", entity, value=official_state)
+        self._prov("digimon", digimon_id, "x_antibody", entity, value=xab_state)
         if image and image.main:
             self._prov("digimon", digimon_id, "main_image", entity, value=image.main)
 
@@ -714,28 +791,87 @@ class CanonicalStore:
                 )
             self._prov("digimon", digimon_id, f"profile_{lang}", rec, value=text)
 
+    def _cache_dir_signature(self, cache_root: Path) -> tuple | None:
+        try:
+            st = cache_root.stat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise
+        return (
+            getattr(st, "st_dev", None),
+            getattr(st, "st_ino", None),
+            st.st_mtime_ns,
+            st.st_size,
+        )
+
+    def _scan_image_index(self, cache_root: Path, to_rel: Callable) -> dict[int, str]:
+        index: dict[int, str] = {}
+        for f in sorted(cache_root.iterdir(), key=lambda p: p.name):
+            if not f.is_file():
+                continue
+            m = re.match(r"digi_(\d{5})_", f.name)
+            if not m:
+                continue
+            index.setdefault(int(m.group(1)), to_rel(cache_root, f))
+        return index
+
     def _cached_main_rel(self, cache_root: Path, digimon_id: int, to_rel: Callable) -> str | None:
         """Deterministic cache-relative main-image path for `digimon_id`, or None.
 
-        The whole cache root is scanned once and indexed by id (sorted file
-        names), so choosing among multiple files is deterministic and a large
-        cache is not re-globbed once per entity.
+        The directory index is cached only while the directory signature is
+        unchanged; if files change (or the cached path disappears), it is
+        rescanned. A scan failure is never cached as an authoritative empty
+        index: the next call re-verifies instead of trusting stale/partial data.
         """
-        if self._image_index is None or self._image_cache_root != cache_root:
-            index: dict[int, str] = {}
+        try:
+            sig = self._cache_dir_signature(cache_root)
+        except OSError as exc:
+            logger.warning("image cache index scan failed for %s: %s (will revalidate)", cache_root, exc)
+            self._image_index = None
+            self._image_cache_root = cache_root
+            self._image_index_sig = None
+            return None
+        if sig is None:
+            # cache dir does not exist (or vanished): empty only for now; a
+            # later call re-checks because sig will differ once created.
+            if self._image_cache_root == cache_root and self._image_index_sig is not None:
+                self._image_index = {}
+                self._image_index_sig = None
+            elif self._image_cache_root != cache_root:
+                self._image_index = {}
+                self._image_cache_root = cache_root
+                self._image_index_sig = None
+            return None
+        needs_scan = (
+            self._image_index is None
+            or self._image_cache_root != cache_root
+            or self._image_index_sig != sig
+        )
+        if not needs_scan and self._image_index is not None:
+            rel = self._image_index.get(digimon_id)
+            if rel is not None and (cache_root / rel).is_file():
+                return rel
+        if needs_scan:
             try:
-                for f in sorted(cache_root.iterdir(), key=lambda p: p.name):
-                    if not f.is_file():
-                        continue
-                    m = re.match(r"digi_(\d{5})_", f.name)
-                    if not m:
-                        continue
-                    index.setdefault(int(m.group(1)), to_rel(cache_root, f))
-            except OSError:
-                pass
+                index = self._scan_image_index(cache_root, to_rel)
+            except OSError as exc:
+                logger.warning(
+                    "image cache index scan failed for %s: %s (will revalidate)", cache_root, exc
+                )
+                self._image_index = None
+                self._image_cache_root = cache_root
+                self._image_index_sig = None
+                return None
             self._image_index = index
             self._image_cache_root = cache_root
-        return self._image_index.get(digimon_id)
+            self._image_index_sig = sig
+        if self._image_index is None:
+            return None
+        rel = self._image_index.get(digimon_id)
+        if rel is not None and not (cache_root / rel).is_file():
+            return None
+        return rel
 
     def _merge_image(self, digimon_id: int, rec: SourceDigimon) -> None:
         if not rec.image_url:
@@ -901,18 +1037,30 @@ class CanonicalStore:
         and also queued for manual review.
         """
         distinct: dict[str, dict[str, Any]] = {}
-        for v, s, sid in candidates:
+        full_candidates: list[dict[str, Any]] = []
+        chosen_value = choice["value"] if choice else None
+        for c in candidates:
+            v, s, sid, raw_val = self._unpack_candidate(c)
             if v is None or v == "unknown":
                 continue
             prio = SOURCE_PRIORITY.get(s, 0)
             if v not in distinct or prio > distinct[v]["prio"]:
                 distinct[v] = {"source": s, "source_id": sid, "prio": prio}
+            entry: dict[str, Any] = {
+                "value": v, "source": s, "source_id": sid, "priority": prio,
+            }
+            if raw_val is not None:
+                entry["raw"] = raw_val
+            if chosen_value is not None and v == chosen_value:
+                entry["selected"] = True
+            full_candidates.append(entry)
         if len(distinct) < 2:
             return
         items = list(distinct.items())  # [(value, {source, source_id, prio})]
         (va, ca), (vb, cb) = items[0], items[1]
         resolution = choice["reason"] if choice else "unresolved"
         review_status = "review" if (choice and choice["needs_review"]) else "auto"
+        candidates_json = full_candidates
         self.conn.execute(
             """INSERT OR IGNORE INTO data_conflict
                (entity_type, entity_id, field, source_a, source_id_a, value_a,
@@ -923,9 +1071,9 @@ class CanonicalStore:
                 entity_type, entity_id, field,
                 ca["source"], ca["source_id"], va,
                 cb["source"], cb["source_id"], vb,
-                choice["value"] if choice else None,
+                chosen_value,
                 choice["source"] if choice else None,
-                json.dumps(choice["candidates"] if choice else [], ensure_ascii=False),
+                json.dumps(candidates_json, ensure_ascii=False),
                 review_status, resolution,
             ],
         )
@@ -933,7 +1081,7 @@ class CanonicalStore:
             self.queue_review(
                 entity_type, entity_id,
                 f"{field} conflict cannot be resolved by source priority",
-                {"field": field, "candidates": choice["candidates"] if choice else [],
+                {"field": field, "candidates": candidates_json,
                  "reason": resolution},
             )
 

@@ -152,22 +152,41 @@ class _CountingConnection(sqlite3.Connection):
 def _open_readonly(db: Path) -> _CountingConnection:
     # Percent-encoded file:/// URI: paths containing '#', '?', '%' or spaces
     # must not be misparsed as URI fragments/queries/escapes.
-    conn = sqlite3.connect(readonly_uri(db), uri=True, factory=_CountingConnection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+    conn: _CountingConnection | None = None
+    try:
+        conn = sqlite3.connect(readonly_uri(db), uri=True, factory=_CountingConnection)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+    except BaseException:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        raise
 
 
 def _open_write(db: Path) -> _CountingConnection:
     # mode=rw (never mode=rwc): a path that vanished between the existence
     # check and connect must fail instead of silently creating an empty DB.
-    conn = sqlite3.connect(write_uri(db), uri=True, factory=_CountingConnection, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+    conn: _CountingConnection | None = None
+    try:
+        conn = sqlite3.connect(write_uri(db), uri=True, factory=_CountingConnection, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+    except BaseException:
+        # PRAGMA/connect failures must not leak an open SQLite handle.
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        raise
 
 
 def _db() -> Any:
@@ -182,7 +201,13 @@ def _db() -> Any:
     # A non-empty corrupt file is opened as before so the stable JSON 500
     # handler reports "database query failed" (existing contract); writes use
     # _db_write's stricter header/identity gate.
-    return _open_readonly(db)
+    try:
+        return _open_readonly(db)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "unable to open" in msg or "locked" in msg or "busy" in msg:
+            raise HTTPException(503, "Database is unavailable; retry shortly.") from None
+        raise
 
 
 def _db_write() -> Any:
@@ -195,17 +220,42 @@ def _db_write() -> Any:
     create an empty database. Lock/missing errors map to 409/503.
     """
     db = _db_path()
-    if not db.is_file():
-        raise HTTPException(503, "Dataset not synced yet. Run `uv run python scripts/sync_data.py`.")
-    if not _db_file_ready(db):
-        raise HTTPException(503, "Database file is empty or not a valid SQLite database.")
-    try:
-        return _open_write(db)
-    except sqlite3.OperationalError as exc:
-        msg = str(exc).lower()
-        if "locked" in msg or "busy" in msg:
-            raise HTTPException(409, "Database is busy; retry shortly.") from exc
-        raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
+    # Validate -> open is a race window: bind the verified file identity
+    # (device/inode) to the opened connection and retry if the path was swapped.
+    for _attempt in range(2):
+        if not db.is_file():
+            raise HTTPException(503, "Dataset not synced yet. Run `uv run python scripts/sync_data.py`.")
+        if not _db_file_ready(db):
+            raise HTTPException(503, "Database file is empty or not a valid SQLite database.")
+        try:
+            before = db.stat()
+        except OSError:
+            raise HTTPException(503, "Database is unavailable; retry shortly.") from None
+        try:
+            conn = _open_write(db)
+        except sqlite3.Error as exc:
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg:
+                raise HTTPException(409, "Database is busy; retry shortly.") from exc
+            raise HTTPException(503, "Database is unavailable; retry shortly.") from exc
+        try:
+            after = db.stat()
+        except OSError:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            raise HTTPException(503, "Database is unavailable; retry shortly.") from None
+        if (
+            getattr(before, "st_dev", None) == getattr(after, "st_dev", None)
+            and getattr(before, "st_ino", None) == getattr(after, "st_ino", None)
+        ):
+            return conn
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    raise HTTPException(503, "Database file changed during open; retry shortly.")
 
 
 def _validate_filter_enum(value: str | None, allowed: set[str], name: str) -> None:

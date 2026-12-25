@@ -82,11 +82,23 @@ SUCCESS_RECORDS = [
 ]
 
 
+def _seed_baseline_evidence(db: Path, reports_dir: Path) -> None:
+    """Seed only the legacy state source-set (no fake DB run/report) so existing
+    tests keep exercising their normal rebuild paths; tests that delete/corrupt
+    state establish their own formal DB evidence when needed."""
+    from pipeline.core.sync_state import SyncState
+
+    state = SyncState(db.parent / ".sync_state.json")
+    state.set("sync_data", sources=["dapi"])
+    state.save()
+
+
 @pytest.fixture
 def live_db(tmp_path):
     db = tmp_path / "digidex.sqlite"
     conn = build_fixture_db(db)
     conn.close()
+    _seed_baseline_evidence(db, tmp_path / "reports")
     return db
 
 
@@ -456,12 +468,19 @@ def test_manifest_write_failure_is_detected(env_db, tmp_path, monkeypatch):
     rc = sync_data.run(["--sources", "dapi"], loader=loader, reports_dir=tmp_path / "reports")
     assert rc != 0
     # the DB is live (canonical publish happened) but the run is non-zero and
-    # the split is recoverable (state file has no source set yet).
+    # the split is recoverable: state still names the previous baseline run,
+    # never the newly published run whose manifest could not be written.
     assert digimon_count(env_db) == len(SUCCESS_RECORDS)
     assert before != db_hash(env_db)
     state_path = tmp_path / ".sync_state.json"
     data = json.loads(state_path.read_text("utf-8")) if state_path.exists() else {}
-    assert not data.get("sync_data", {}).get("sources")
+    conn = connect(env_db)
+    latest_run = conn.execute(
+        "SELECT run_id FROM sync_run ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    conn.close()
+    assert data.get("sync_data", {}).get("run_id") != latest_run["run_id"]
+    assert not data.get("dapi", {}).get("content_hash", "").startswith("x")
 
 
 def test_checkpoint_failure_keeps_db(env_db, tmp_path, monkeypatch):

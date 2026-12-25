@@ -33,7 +33,12 @@ from typing import Any
 
 from .config import BACKUP_DIR, CONFLICT_PATH, IMAGES_DIR, MANUAL_REVIEW_PATH, SYNC_STATE_PATH
 from .manifest import manifest_path_for, read_manifest
-from .schema import SCHEMA_VERSION, connect_readonly, verify_integrity
+from .schema import (
+    SCHEMA_VERSION,
+    _snapshot_facts,
+    connect_readonly,
+    verify_integrity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +79,84 @@ def _hash_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _db_snapshot_date(db_path: Path) -> str | None:
+def _is_plain_int(value: Any) -> bool:
+    """True for a real int (bool is an int subclass and must be rejected)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def _db_identity(db_path: Path) -> dict:
+    """Strict logical identity of a SQLite database.
+
+    Content hash alone is not enough to bind a backup's provenance: this
+    captures the authoritative user_version, schema digest and row-level
+    fingerprints of every key table, so a fork/rebuilt DB with the same
+    version/table names/length is distinguishable. Raises BackupError on any
+    read error (never returns an empty/partial identity).
+    """
     try:
-        conn = connect_readonly(db_path)
+        conn = connect_readonly(db_path, immutable=True)
+    except sqlite3.Error as exc:
+        raise BackupError(f"cannot open database for identity check: {db_path}: {exc}") from exc
+    try:
+        facts = _snapshot_facts(conn)
+    except (sqlite3.Error, OSError) as exc:
+        raise BackupError(f"cannot compute database identity: {db_path}: {exc}") from exc
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    if not facts.get("integrity"):
+        raise BackupError(f"database failed physical identity check: {db_path}")
+    key_tables = {
+        t: {"rows": int(info["rows"]), "sha256": str(info["sha256"])}
+        for t, info in sorted((facts.get("key_tables") or {}).items())
+    }
+    payload = {
+        "user_version": int(facts["user_version"]),
+        "schema_digest": str(facts["schema_digest"]),
+        "key_tables": key_tables,
+    }
+    digest = _hash_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    return {**payload, "digest": digest}
+
+
+def _tree_digest(root: Path) -> dict:
+    """Deterministic digest of a directory tree (relative path, size, sha256)."""
+    entries: list[dict] = []
+    total = 0
+    try:
+        paths = sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix())
+        for p in paths:
+            rel = p.relative_to(root).as_posix()
+            if p.is_symlink():
+                raise BackupError(f"symlink not allowed in backup tree: {p}")
+            if p.is_dir():
+                continue
+            if not p.is_file():
+                raise BackupError(f"non-regular file in backup tree: {p}")
+            size = p.stat().st_size
+            entries.append({"path": rel, "size": size, "sha256": _hash_bytes(p.read_bytes())})
+            total += size
+    except BackupError:
+        raise
+    except OSError as exc:
+        raise BackupError(f"cannot read backup tree {root}: {exc}") from exc
+    digest = _hash_bytes(json.dumps(entries, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    return {"digest": digest, "files": len(entries), "bytes": total, "entries": entries}
+
+
+def _db_snapshot_date(db_path: Path, *, immutable: bool = False) -> str | None:
+    try:
+        conn = connect_readonly(db_path, immutable=immutable)
         try:
             row = conn.execute(
                 "SELECT snapshot_date FROM snapshot ORDER BY id DESC LIMIT 1"
@@ -86,6 +166,47 @@ def _db_snapshot_date(db_path: Path) -> str | None:
             conn.close()
     except sqlite3.Error:
         return None
+
+
+def _db_latest_run(db_path: Path) -> dict | None:
+    """Latest sync_run row (run_id/sources/snapshot_date) of a DB, if any."""
+    try:
+        conn = connect_readonly(db_path, immutable=True)
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()}
+            if "sync_run" not in tables:
+                return None
+            row = conn.execute(
+                "SELECT run_id, sources, snapshot_date FROM sync_run "
+                "ORDER BY run_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return None
+    if row is None or not row["run_id"]:
+        return None
+    return {
+        "run_id": row["run_id"],
+        "sources": [s.strip() for s in (row["sources"] or "").split(",") if s.strip()],
+        "snapshot_date": row["snapshot_date"],
+    }
+
+
+def _user_version_strict(db_path: Path) -> int:
+    try:
+        conn = connect_readonly(db_path, immutable=True)
+        try:
+            val = conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+        raise BackupError(f"cannot read PRAGMA user_version from {db_path}: {exc}") from exc
+    if not _is_plain_int(val) or val < 0:
+        raise BackupError(f"invalid PRAGMA user_version in {db_path}: {val!r}")
+    return val
 
 
 def list_backups(backup_root: Path = BACKUP_DIR) -> list[Path]:
@@ -109,6 +230,10 @@ def _consistent_db_copy(src_path: Path, dst_path: Path) -> None:
         try:
             src.backup(dst)
             dst.commit()
+            # A WAL-mode source can leave the copy in WAL journal mode; make the
+            # snapshot self-contained before it leaves this function.
+            dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            dst.execute("PRAGMA journal_mode=DELETE")
         finally:
             dst.close()
     finally:
@@ -268,11 +393,16 @@ def _create_backup_locked(
         copied[role] = target
 
     img_root = images_dir or IMAGES_DIR
+    images_digest = None
     if with_images and img_root.exists():
         img_target = out_dir / IMAGES_SUBDIR
         if img_target.exists():
             shutil.rmtree(img_target)
         shutil.copytree(img_root, img_target)
+        tree = _tree_digest(img_target)
+        images_digest = {
+            "digest": tree["digest"], "files": tree["files"], "bytes": tree["bytes"],
+        }
         includes_images = True
     else:
         includes_images = False
@@ -286,20 +416,34 @@ def _create_backup_locked(
 
     manifest = read_manifest(manifest_path) or {}
     db_sha = _sha256(db_copy)
-    # the backup's schema is the COPY'S actual schema (authoritative); the
-    # publish manifest may be stale if the DB was migrated in place after the
-    # manifest was written (e.g. v7 manifest, v8 DB).
-    db_schema = _read_user_version(db_copy)
+    db_size = db_copy.stat().st_size
+    # the backup's schema/identity/snapshot are the COPY'S actual values
+    # (authoritative); a stale publish manifest never overrides the DB.
+    db_schema = _user_version_strict(db_copy)
+    identity = _db_identity(db_copy)
+    latest = _db_latest_run(db_copy)
+    actual_snapshot = _db_snapshot_date(db_copy, immutable=True)
+    snapshot_date = (latest or {}).get("snapshot_date") or actual_snapshot \
+        or manifest.get("snapshot_date")
+    run_id = (latest or {}).get("run_id") or manifest.get("run_id")
+    sources = (latest or {}).get("sources")
+    if not sources:
+        raw_sources = manifest.get("sources")
+        if isinstance(raw_sources, list):
+            sources = [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
+    sources = sources or []
     backup_meta = {
         "backup_id": out_dir.name,
         "created_at": _now_ts(),
-        "snapshot_date": manifest.get("snapshot_date") or _db_snapshot_date(db_copy),
-        "run_id": manifest.get("run_id"),
-        "sources": manifest.get("sources"),
+        "snapshot_date": snapshot_date,
+        "run_id": run_id,
+        "sources": sources,
         "database_sha256": db_sha,
-        "database_size": db_copy.stat().st_size,
-        "schema_version": db_schema or manifest.get("schema_version"),
+        "database_size": db_size,
+        "schema_version": db_schema,
+        "logical_identity": identity,
         "includes_images": includes_images,
+        "images_digest": images_digest,
         "image_stage": manifest.get("image_stage"),
         "files": {
             role: {
@@ -309,11 +453,17 @@ def _create_backup_locked(
             }
             for role, p in copied.items()
         },
-        "missing_files": missing,
+        "missing_files": sorted(missing),
     }
     (out_dir / BACKUP_MANIFEST).write_text(
         json.dumps(backup_meta, indent=2, ensure_ascii=False), "utf-8"
     )
+    # self-check: never hand back a backup that its own strict validator rejects
+    try:
+        validate_backup(out_dir)
+    except BackupError:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
 
     if keep is not None:
         pruned = prune_backups(backup_root, keep=keep, keep_exact=out_dir)
@@ -333,35 +483,118 @@ def _read_user_version(db_path: Path) -> int:
         return 0
 
 
-def prune_backups(backup_root: Path, keep: int, keep_exact: Path | None = None) -> list[Path]:
-    """Delete the oldest backups beyond ``keep``; returns removed paths.
+def _evidence_signature(info: dict) -> str:
+    """Canonical identity of a validated backup's evidence (TOCTOU binding)."""
+    keep = {
+        "database_sha256": info.get("database_sha256"),
+        "database_size": info.get("database_size"),
+        "schema_version": info.get("schema_version"),
+        "snapshot_date": info.get("snapshot_date"),
+        "run_id": info.get("run_id"),
+        "sources": info.get("sources"),
+        "logical_identity": info.get("logical_identity"),
+        "includes_images": info.get("includes_images"),
+        "images_digest": info.get("images_digest"),
+        "files": info.get("files"),
+        "missing_files": info.get("missing_files"),
+    }
+    return _hash_bytes(json.dumps(keep, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
-    ``keep_exact`` (the backup just created) is never pruned: with ``keep=0``
-    only older backups are removed and the new backup is retained.
+
+def prune_backups(backup_root: Path, keep: int, keep_exact: Path | None = None) -> list[Path]:
+    """Delete the oldest backups beyond ``keep``; returns only paths actually removed.
+
+    ``keep_exact`` (the backup just created) is always retained regardless of
+    its sort position or ``keep`` value. Removal follows the real newest-first
+    order of backups under ``backup_root``; deletion failures are logged and
+    never counted as removed.
     """
-    kept = list_backups(backup_root)
-    if keep_exact is not None and keep_exact not in kept:
-        kept = [keep_exact, *kept]
     if keep < 0:
-        remove: list[Path] = []
-    elif keep == 0 and keep_exact is not None:
-        remove = [p for p in kept if p != keep_exact]
+        return []
+    ordered = list_backups(backup_root)
+    if keep_exact is not None:
+        keep_exact = Path(keep_exact)
+        if keep_exact not in ordered and keep_exact.exists():
+            ordered = [keep_exact, *ordered]
+    victims: list[Path] = []
+    if keep_exact is not None:
+        # Always leave keep_exact; when keep>0 also leave the newest keep-1 others.
+        target = max(keep, 1)
+        remaining = list(ordered)
+        while len(remaining) > target:
+            victim = next((p for p in reversed(remaining) if p != keep_exact), None)
+            if victim is None:
+                break
+            remaining.remove(victim)
+            victims.append(victim)
     else:
-        remove = kept[keep:]
-    for p in remove:
-        shutil.rmtree(p, ignore_errors=True)
-    return remove
+        victims = ordered[keep:]
+    removed: list[Path] = []
+    root = Path(backup_root)
+    for p in victims:
+        try:
+            if p.parent != root or p == keep_exact or not p.is_dir() or p.is_symlink():
+                logger.error("refusing to prune unverified backup path %s", p)
+                continue
+            shutil.rmtree(p)
+            if p.exists():
+                logger.error("backup prune did not remove %s", p)
+                continue
+            removed.append(p)
+        except OSError as exc:
+            logger.error("could not prune backup %s: %s", p, exc)
+    return removed
+
+
+def _validate_file_entry(backup_dir: Path, role: str, entry: Any) -> None:
+    rel = CORE_FILES[role]
+    if not isinstance(entry, dict):
+        raise BackupError(f"backup manifest files[{role!r}] must be an object")
+    if entry.get("path") != rel.as_posix():
+        raise BackupError(
+            f"backup manifest files[{role!r}].path must be {rel.as_posix()!r}"
+        )
+    size = entry.get("size")
+    if not _is_plain_int(size) or size < 0:
+        raise BackupError(f"backup manifest files[{role!r}].size must be a non-negative int")
+    if not _is_sha256(entry.get("sha256")):
+        raise BackupError(f"backup manifest files[{role!r}].sha256 must be a 64-char hex digest")
+    p = backup_dir / rel
+    if p.is_symlink() or not p.is_file():
+        raise BackupError(f"backup is missing {rel} (role={role})")
+    try:
+        stat = p.stat()
+        actual_sha = _sha256(p)
+    except OSError as exc:
+        raise BackupError(f"cannot read backup file {rel}: {exc}") from exc
+    if stat.st_size != size:
+        raise BackupError(f"{rel} size mismatch: backup.json says {size}, actual {stat.st_size}")
+    if actual_sha is None:
+        raise BackupError(f"cannot hash backup file {rel}")
+    if actual_sha != entry["sha256"]:
+        raise BackupError(
+            f"{rel} SHA-256 mismatch: backup.json says {entry['sha256']}, actual {actual_sha}"
+        )
 
 
 def validate_backup(backup_dir: Path) -> dict:
-    """Validate a backup directory; raises BackupError on any problem.
+    """Strict validation of a backup directory; raises BackupError on any problem.
 
-    Checks, in order: backup manifest present, every listed core file exists,
-    DB SHA-256 matches the manifest, SQLite integrity passes, and the DB schema
-    version is not newer than the running code can open (S0-2).
+    Evidence requirements (fail-closed):
+    - every core role is explicitly accounted for in ``files`` or ``missing_files``
+      (an omitted role or empty hash/size never passes);
+    - each recorded file matches its exact relative path, size and SHA-256, with
+      no symlinks;
+    - database SHA-256/size, strict int ``schema_version`` (authoritative PRAGMA
+      user_version, 0 included) and logical identity must match the DB copy;
+    - snapshot/run/source identity is consistent with the DB's own records;
+    - a legacy/incomplete manifest is rejected (quarantine/diagnose/rebuild only).
     """
+    backup_dir = Path(backup_dir)
+    if not backup_dir.is_dir() or backup_dir.is_symlink():
+        raise BackupError(f"not a backup directory: {backup_dir}")
     meta_path = backup_dir / BACKUP_MANIFEST
-    if not meta_path.exists():
+    if meta_path.is_symlink() or not meta_path.is_file():
         raise BackupError(f"not a backup (missing {BACKUP_MANIFEST}): {backup_dir}")
     try:
         meta = json.loads(meta_path.read_text("utf-8"))
@@ -370,42 +603,81 @@ def validate_backup(backup_dir: Path) -> dict:
     if not isinstance(meta, dict):
         raise BackupError(f"invalid backup manifest (not an object): {meta_path}")
 
-    for role, rel in CORE_FILES.items():
-        entry = meta.get("files", {}).get(role)
-        if entry is None:
-            continue  # runtime file was missing at backup time — recorded, not required
-        p = backup_dir / rel
-        if not p.exists():
-            raise BackupError(f"backup is missing {rel} (role={role})")
-        # P1-1: every recorded file must match its recorded size + SHA-256, not
-        # just the database — a tampered state/report/conflict/review file is
-        # detected before any restore could overwrite the live dataset.
-        if entry.get("size") is not None and p.stat().st_size != entry["size"]:
-            raise BackupError(
-                f"{rel} size mismatch: backup.json says {entry['size']}, actual {p.stat().st_size}"
-            )
-        if entry.get("sha256"):
-            actual = _sha256(p)
-            if actual != entry["sha256"]:
+    files = meta.get("files")
+    missing = meta.get("missing_files")
+    if not isinstance(files, dict):
+        raise BackupError("backup manifest missing valid 'files' object")
+    if not isinstance(missing, list) or not all(isinstance(r, str) for r in missing):
+        raise BackupError("backup manifest missing valid 'missing_files' list")
+    if len(missing) != len(set(missing)):
+        raise BackupError("backup manifest 'missing_files' contains duplicates")
+    unknown_files = sorted(set(files) - set(CORE_FILES))
+    unknown_missing = sorted(set(missing) - set(CORE_FILES))
+    if unknown_files or unknown_missing:
+        raise BackupError(
+            f"backup manifest names unknown roles: files={unknown_files}, missing={unknown_missing}"
+        )
+    overlap = sorted(set(files) & set(missing))
+    if overlap:
+        raise BackupError(f"backup manifest records roles as both present and missing: {overlap}")
+    if "database" in missing or "database" not in files:
+        raise BackupError("backup manifest does not record a present database role")
+    for role in CORE_FILES:
+        if role in files:
+            _validate_file_entry(backup_dir, role, files[role])
+        elif role not in missing:
+            raise BackupError(f"backup manifest does not account for role {role!r}")
+        else:
+            p = backup_dir / CORE_FILES[role]
+            if p.exists() or p.is_symlink():
                 raise BackupError(
-                    f"{rel} SHA-256 mismatch: backup.json says {entry['sha256']}, actual {actual}"
+                    f"backup manifest lists role {role!r} as missing but {CORE_FILES[role]} exists"
                 )
 
     db_copy = backup_dir / CORE_FILES["database"]
-    if not db_copy.exists():
-        raise BackupError(f"backup is missing database: {db_copy}")
-
     db_sha = _sha256(db_copy)
-    if meta.get("database_sha256") and db_sha != meta["database_sha256"]:
+    declared_sha = meta.get("database_sha256")
+    if not _is_sha256(declared_sha):
+        raise BackupError("backup manifest database_sha256 must be a 64-char hex digest")
+    if db_sha is None:
+        raise BackupError(f"cannot hash backup database: {db_copy}")
+    if db_sha != declared_sha:
         raise BackupError(
-            f"database SHA-256 mismatch: backup.json says {meta['database_sha256']}, "
-            f"actual {db_sha}"
+            f"database SHA-256 mismatch: backup.json says {declared_sha}, actual {db_sha}"
+        )
+    declared_size = meta.get("database_size")
+    if not _is_plain_int(declared_size) or declared_size <= 0:
+        raise BackupError("backup manifest database_size must be a positive integer")
+    try:
+        actual_size = db_copy.stat().st_size
+    except OSError as exc:
+        raise BackupError(f"cannot stat backup database: {exc}") from exc
+    if actual_size != declared_size:
+        raise BackupError(
+            f"database size mismatch: backup.json says {declared_size}, actual {actual_size}"
+        )
+    if files["database"]["size"] != declared_size or files["database"]["sha256"] != declared_sha:
+        raise BackupError("backup manifest database entry disagrees with database_sha256/size")
+
+    schema_version = meta.get("schema_version")
+    if not _is_plain_int(schema_version) or schema_version < 0:
+        raise BackupError("backup manifest schema_version must be a non-negative integer")
+    if schema_version > SCHEMA_VERSION:
+        raise BackupError(
+            f"backup schema_version {schema_version} is newer than this build "
+            f"({SCHEMA_VERSION}); refusing to restore"
         )
     if not verify_integrity(db_copy):
         raise BackupError(f"backup database failed SQLite integrity_check: {db_copy}")
     try:
         _conn = connect_readonly(db_copy, immutable=True)
         try:
+            actual_version = _conn.execute("PRAGMA user_version").fetchone()[0]
+            if not _is_plain_int(actual_version) or actual_version != schema_version:
+                raise BackupError(
+                    f"backup schema_version {schema_version} does not match database "
+                    f"PRAGMA user_version {actual_version!r}"
+                )
             if _conn.execute("PRAGMA foreign_key_check").fetchall():
                 raise BackupError(f"backup database failed foreign_key_check: {db_copy}")
             _tables = {r[0] for r in _conn.execute(
@@ -415,16 +687,94 @@ def validate_backup(backup_dir: Path) -> dict:
                 raise BackupError(f"backup database has no digimon table: {db_copy}")
         finally:
             _conn.close()
+    except BackupError:
+        raise
     except sqlite3.Error as exc:
         raise BackupError(f"backup database is unreadable: {db_copy}: {exc}") from exc
+    for suffix in ("-wal", "-shm", "-journal"):
+        if Path(str(db_copy) + suffix).exists():
+            raise BackupError(f"backup database has sidecar {suffix}; not self-contained")
 
-    schema_version = meta.get("schema_version") or _read_user_version(db_copy)
-    if schema_version and int(schema_version) > SCHEMA_VERSION:
-        raise BackupError(
-            f"backup schema_version {schema_version} is newer than this build "
-            f"({SCHEMA_VERSION}); refusing to restore"
-        )
-    return {**meta, "schema_version": int(schema_version or 0)}
+    actual_identity = _db_identity(db_copy)
+    declared_identity = meta.get("logical_identity")
+    if not isinstance(declared_identity, dict):
+        raise BackupError("backup manifest missing logical_identity evidence")
+    if json.dumps(declared_identity, sort_keys=True, ensure_ascii=False) != \
+            json.dumps(actual_identity, sort_keys=True, ensure_ascii=False):
+        raise BackupError("backup logical_identity does not match the database copy")
+
+    snapshot_date = meta.get("snapshot_date")
+    if snapshot_date is not None and (
+        not isinstance(snapshot_date, str) or not snapshot_date.strip()
+    ):
+        raise BackupError("backup manifest snapshot_date must be a non-empty string or null")
+    actual_snapshot = _db_snapshot_date(db_copy, immutable=True)
+    latest = _db_latest_run(db_copy)
+    latest_snap = (latest or {}).get("snapshot_date")
+    if snapshot_date is None:
+        # Null is only valid when neither the DB snapshot table nor its latest
+        # sync_run carries snapshot-date evidence.
+        if actual_snapshot is not None or latest_snap:
+            raise BackupError("backup manifest missing snapshot_date for a database with snapshots")
+    else:
+        if actual_snapshot is not None and actual_snapshot != snapshot_date:
+            # The snapshot table's latest row is authoritative unless the DB's
+            # latest sync_run carries a source snapshot date (both are DB-owned;
+            # when they disagree the run date below still binds the manifest).
+            if not latest_snap:
+                raise BackupError(
+                    f"backup snapshot_date {snapshot_date!r} does not match database snapshot "
+                    f"{actual_snapshot!r}"
+                )
+    sources = meta.get("sources")
+    if not isinstance(sources, list) or not all(
+        isinstance(x, str) and x.strip() for x in sources
+    ):
+        raise BackupError("backup manifest missing valid sources list")
+    run_id = meta.get("run_id")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        raise BackupError("backup manifest run_id must be a non-empty string or null")
+    if latest is not None:
+        if run_id is not None and run_id != latest["run_id"]:
+            raise BackupError(
+                f"backup run_id {run_id!r} does not match database latest run "
+                f"{latest['run_id']!r}"
+            )
+        if latest["sources"] and sorted(sources) != sorted(latest["sources"]):
+            raise BackupError(
+                f"backup sources {sources} do not match database run sources {latest['sources']}"
+            )
+        if latest_snap and latest_snap != snapshot_date:
+            raise BackupError(
+                f"backup snapshot_date {snapshot_date!r} does not match database run "
+                f"{latest_snap!r}"
+            )
+
+    includes_images = meta.get("includes_images")
+    if not isinstance(includes_images, bool):
+        raise BackupError("backup manifest includes_images must be a boolean")
+    images_dir = backup_dir / IMAGES_SUBDIR
+    if includes_images:
+        declared_images = meta.get("images_digest")
+        if not isinstance(declared_images, dict):
+            raise BackupError("backup manifest missing images_digest for included images")
+        if images_dir.is_symlink() or not images_dir.is_dir():
+            raise BackupError("backup manifest includes images but images/ is missing")
+        actual_tree = _tree_digest(images_dir)
+        actual_images = {
+            "digest": actual_tree["digest"],
+            "files": actual_tree["files"],
+            "bytes": actual_tree["bytes"],
+        }
+        if json.dumps(declared_images, sort_keys=True) != json.dumps(actual_images, sort_keys=True):
+            raise BackupError("backup images digest does not match images/ contents")
+    else:
+        if images_dir.exists() or images_dir.is_symlink():
+            raise BackupError("backup has unrecorded images/ directory")
+        if meta.get("images_digest") is not None:
+            raise BackupError("backup manifest has images_digest but includes_images is false")
+
+    return {**meta, "schema_version": schema_version}
 
 
 def restore_backup(
@@ -515,11 +865,13 @@ def restore_backup(
                 tmp = _staging_path(images_target)
                 shutil.copytree(images_src, tmp)
                 staged.append((tmp, images_target))
-        # the staged DB temp must be a valid, matching database
+        # every staged item is bound back to the validated manifest evidence
         if not dry_run:
             db_entry = next(((tmp, target) for tmp, target in staged if target == db_path), None)
             if db_entry is not None and not _temp_db_matches(db_entry[0], info):
                 raise BackupError(f"staged database failed re-validation: {db_entry[0]}")
+            if not _staged_matches_info(staged, info, db_path):
+                raise BackupError("staged restore files do not match validated backup evidence")
     except Exception:
         if not dry_run:
             _cleanup_temps(staged)
@@ -538,6 +890,18 @@ def restore_backup(
 
     try:
         with sync_lock(db_lock_path(db_path)):
+            # TOCTOU re-check: the backup directory and every staged copy must
+            # still be the exact evidence validated above, re-validated while
+            # holding the same writer lock used for the commit.
+            fresh = validate_backup(backup_dir)
+            if _evidence_signature(fresh) != _evidence_signature(info):
+                raise BackupError(
+                    "backup changed between validation and restore commit; refusing"
+                )
+            if not _staged_matches_info(staged, info, db_path):
+                raise BackupError(
+                    "staged restore files changed between staging and commit; refusing"
+                )
             committed = _commit_with_rollback(staged)
     except SyncLockError as exc:
         _cleanup_temps(staged)
@@ -708,8 +1072,66 @@ def _commit_with_rollback(staged: list[tuple[Path, Path]]) -> list[Path]:
 def _temp_db_matches(tmp: Path, info: dict) -> bool:
     if not verify_integrity(tmp):
         return False
+    try:
+        if tmp.stat().st_size != info.get("database_size"):
+            return False
+        if _user_version_strict(tmp) != info.get("schema_version"):
+            return False
+        if json.dumps(_db_identity(tmp), sort_keys=True, ensure_ascii=False) != \
+                json.dumps(info.get("logical_identity"), sort_keys=True, ensure_ascii=False):
+            return False
+    except (OSError, BackupError):
+        return False
     sha = _sha256(tmp)
-    return sha == info.get("database_sha256")
+    return sha is not None and sha == info.get("database_sha256")
+
+
+def _staged_matches_info(staged: list[tuple[Path, Path]], info: dict,
+                         db_path: Path) -> bool:
+    """Verify every staged file/dir still matches the validated manifest."""
+    files_meta = info.get("files") or {}
+    for tmp, target in staged:
+        if target == db_path:
+            if not _temp_db_matches(tmp, info):
+                return False
+            continue
+        # map back from target name relative to db parent for runtime roles,
+        # and identify images dir separately
+        if tmp.is_dir() and not tmp.is_symlink():
+            if target.name == IMAGES_SUBDIR:
+                if not info.get("includes_images"):
+                    return False
+                try:
+                    tree = _tree_digest(tmp)
+                except BackupError:
+                    return False
+                declared = info.get("images_digest") or {}
+                actual = {"digest": tree["digest"], "files": tree["files"], "bytes": tree["bytes"]}
+                if json.dumps(declared, sort_keys=True) != json.dumps(actual, sort_keys=True):
+                    return False
+                continue
+            return False
+        role = None
+        for r, rel in CORE_FILES.items():
+            if r == "database":
+                continue
+            if target.name == rel.name:
+                role = r
+                break
+        if role is None or role not in files_meta:
+            return False
+        entry = files_meta[role]
+        try:
+            if tmp.is_symlink() or not tmp.is_file():
+                return False
+            if tmp.stat().st_size != entry.get("size"):
+                return False
+            sha = _sha256(tmp)
+        except OSError:
+            return False
+        if sha is None or sha != entry.get("sha256"):
+            return False
+    return True
 
 
 def _remove_empty_dirs(dirs: list[Path]) -> None:

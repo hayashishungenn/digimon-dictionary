@@ -126,7 +126,7 @@ def test_legacy_absolute_migrates_relative_and_renames(tmp_path):
         db, cache_root,
         [{"digimon_id": 1, "remote_url": url,
           "local_path": rf"{LEGACY_ROOT}\digi_00001_Agumon.png"}],
-        main_files={"digi_00001_Agumon.png": b"png"},
+        main_files={"digi_00001_Agumon.png": _real_png()},
     )
     rc = _migrate(tmp_path, db, cache_root)
     assert rc == 0
@@ -162,7 +162,7 @@ def test_already_relative_kept(tmp_path):
     target = main_rel(2, url)
     _make_db(db, cache_root,
              [{"digimon_id": 2, "remote_url": url, "local_path": target}],
-             main_files={target: b"png"})
+             main_files={target: _real_png()})
     rc = _migrate(tmp_path, db, cache_root)
     assert rc == 0
     row = _image_rows(db)[0]
@@ -190,7 +190,7 @@ def test_pending_with_existing_file_becomes_downloaded(tmp_path):
              [{"digimon_id": 4, "remote_url": url,
                "local_path": rf"{LEGACY_ROOT}\digi_00004_D.png",
                "download_status": "pending"}],
-             main_files={"digi_00004_D.png": b"png"})
+             main_files={"digi_00004_D.png": _real_png()})
     rc = _migrate(tmp_path, db, cache_root)
     assert rc == 0
     row = _image_rows(db)[0]
@@ -202,7 +202,7 @@ def test_thumbnail_metadata_backfilled(tmp_path):
     db = tmp_path / "digidex.sqlite"
     cache_root = tmp_path / "images"
     url = "https://digi-api.com/x/Agumon.png"
-    png = _real_png()
+    png = _real_png(64, 48)
     _make_db(
         db, cache_root,
         [{"digimon_id": 1, "remote_url": url,
@@ -219,6 +219,13 @@ def test_thumbnail_metadata_backfilled(tmp_path):
     assert thumb["width"] == 64 and thumb["height"] == 48
     assert _digimon_thumbnail(db, 1) == "thumbs/digi_00001.png"
     assert _forbidden_count(db) == 0
+    # P2: thumbnail is bound to the main image content hash via cache manifest
+    import hashlib
+    import json
+
+    manifest = json.loads((cache_root / "thumbs" / "manifest.json").read_text("utf-8"))
+    assert manifest["items"]["1"]["source_sha256"] == hashlib.sha256(png).hexdigest()
+    assert manifest["items"]["1"]["thumb_sha256"] == thumb["sha256"]
 
 
 def test_mixed_db_no_forbidden_paths_remain(tmp_path):
@@ -234,7 +241,7 @@ def test_mixed_db_no_forbidden_paths_remain(tmp_path):
             {"digimon_id": 3, "remote_url": r"C:\Windows\evil.png",
              "local_path": r"C:\Windows\evil.png"},  # unlocatable
         ],
-        main_files={"digi_00001_A.png": b"png"},
+        main_files={"digi_00001_A.png": _real_png()},
     )
     rc = _migrate(tmp_path, db, cache_root)
     assert rc == 0
@@ -253,7 +260,7 @@ def test_idempotent(tmp_path):
     _make_db(db, cache_root,
              [{"digimon_id": 1, "remote_url": url,
                "local_path": rf"{LEGACY_ROOT}\digi_00001_A.png"}],
-             main_files={"digi_00001_A.png": b"png"},
+             main_files={"digi_00001_A.png": _real_png()},
              thumb_files={"thumbs/digi_00001.png": _real_png(64, 48)})
     assert _migrate(tmp_path, db, cache_root) == 0
     first = [tuple(r) for r in _image_rows(db)]
@@ -270,7 +277,7 @@ def test_integrity_failure_exits_1(tmp_path, monkeypatch):
     _make_db(db, cache_root,
              [{"digimon_id": 1, "remote_url": "https://x/a.png",
                "local_path": rf"{LEGACY_ROOT}\digi_00001_A.png"}],
-             main_files={"digi_00001_A.png": b"png"})
+             main_files={"digi_00001_A.png": _real_png()})
     monkeypatch.setattr(migrate, "verify_integrity", lambda db: False)
     assert _migrate(tmp_path, db, cache_root) == 1
     assert _image_rows(db)[0]["local_path"] is not None  # untouched
@@ -282,7 +289,7 @@ def test_backup_failure_exits_1_and_changes_nothing(tmp_path, monkeypatch):
     _make_db(db, cache_root,
              [{"digimon_id": 1, "remote_url": "https://x/a.png",
                "local_path": rf"{LEGACY_ROOT}\digi_00001_A.png"}],
-             main_files={"digi_00001_A.png": b"png"})
+             main_files={"digi_00001_A.png": _real_png()})
     before = _image_rows(db)[0]["local_path"]
 
     def boom(**kwargs):
@@ -314,7 +321,7 @@ def test_dry_run_changes_nothing(tmp_path):
     _make_db(db, cache_root,
              [{"digimon_id": 1, "remote_url": "https://x/a.png",
                "local_path": rf"{LEGACY_ROOT}\digi_00001_A.png"}],
-             main_files={"digi_00001_A.png": b"png"})
+             main_files={"digi_00001_A.png": _real_png()})
     before = _image_rows(db)[0]["local_path"]
     rc = _migrate(tmp_path, db, cache_root, dry_run=True)
     assert rc == 0

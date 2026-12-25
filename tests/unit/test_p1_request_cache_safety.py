@@ -14,7 +14,18 @@ from pipeline.core.request import Fetcher, _cache_key
 
 
 def _png(w=8, h=8):
-    return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", w, h) + b"\x08\x06\x00\x00\x00"
+    """Genuinely decodable PNG (full decode required since P2)."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (w, h), (0, 0, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _fake_png_header(w=128, h=128):
+    return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", w, h)
 
 
 def _fetcher(handler, *, cache_dir=None, max_retries=0):
@@ -207,19 +218,36 @@ def test_allowed_redirect_chain_and_hop_limit(tmp_path):
 
 
 def test_redirect_to_other_allowed_host_but_private_or_wrong_scheme_rejected(tmp_path):
+    seen: list[str] = []
+
     def handler(req):
+        seen.append(str(req.url))
         if req.url.path == "/to-file":
             return httpx.Response(302, headers={"location": "file:///etc/passwd"})
         if req.url.path == "/to-private":
             return httpx.Response(302, headers={"location": "http://192.168.1.1/x"})
+        if req.url.path == "/to-localhost":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1/x"})
         return httpx.Response(200, content=b"ok")
 
     f = _fetcher(handler, cache_dir=None)
     try:
-        with pytest.raises(httpx.HTTPError):
+        with pytest.raises(httpx.HTTPError, match="non-http"):
             f.get("https://a.test/to-file", allowed_hosts={"a.test"})
-        with pytest.raises(httpx.HTTPError):
-            f.get("https://a.test/to-private", allowed_hosts={"a.test"})
+        assert seen == ["https://a.test/to-file"]
+        seen.clear()
+        # Explicitly include the private target in the allow-list (simulated
+        # only; MockTransport never connects): private-IP refusal must still
+        # win, with exactly one initial request and no hop to the target.
+        with pytest.raises(httpx.HTTPError, match="private/loopback"):
+            f.get("https://a.test/to-private",
+                  allowed_hosts={"a.test", "192.168.1.1"})
+        assert seen == ["https://a.test/to-private"]
+        seen.clear()
+        with pytest.raises(httpx.HTTPError, match="private/loopback"):
+            f.get("https://a.test/to-localhost",
+                  allowed_hosts={"a.test", "127.0.0.1"})
+        assert seen == ["https://a.test/to-localhost"]
     finally:
         f.close()
 
@@ -244,6 +272,63 @@ def test_max_bytes_rejects_oversized_response_and_cache(tmp_path):
             f2.get("https://a.test/big", max_bytes=100)
     finally:
         f2.close()
+
+
+def test_cached_response_byte_cap_rejects_without_network(tmp_path):
+    url = "https://example.test/cached-big"
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, content=b"z" * 200, headers={"etag": '"big"'})
+        return httpx.Response(200, content=b"s" * 50, headers={"etag": '"small"'})
+
+    f = _fetcher(handler, cache_dir=tmp_path)
+    try:
+        r = f.get(url)
+        assert len(r.content) == 200 and calls["n"] == 1
+        # Cache hit larger than max_bytes must be rejected, not served and not
+        # silently bypassed to the network.
+        with pytest.raises(httpx.HTTPError, match="cached response.*exceeds limit"):
+            f.get(url, max_bytes=100)
+        assert calls["n"] == 1
+        # An explicit refresh must not leak/serve the oversized cached copy;
+        # it replaces the cache with a fresh response that fits the cap.
+        r2 = f.get(url, use_cache=False, max_bytes=100)
+        assert r2.from_cache is False and len(r2.content) == 50
+        assert calls["n"] == 2
+    finally:
+        f.close()
+
+
+def test_chunked_oversized_response_without_content_length_rejected_and_closed():
+    state = {"closed": False, "response": None}
+
+    def chunks():
+        try:
+            for _ in range(5):
+                yield b"x" * 50
+        finally:
+            state["closed"] = True
+
+    def handler(req):
+        resp = httpx.Response(200, content=chunks(), headers={})
+        state["response"] = resp
+        return resp
+
+    f = _fetcher(handler, cache_dir=None)
+    try:
+        with pytest.raises(httpx.HTTPError, match="exceeds limit"):
+            f.get("https://a.test/chunked", max_bytes=100)
+    finally:
+        f.close()
+    resp = state["response"]
+    assert resp is not None
+    assert "content-length" not in {k.lower() for k in resp.headers}
+    assert "chunked" in (resp.headers.get("transfer-encoding") or "").lower()
+    assert resp.is_closed is True
+    assert state["closed"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +455,11 @@ def test_ensure_type_reselects_id_after_ignored_insert(tmp_path):
             self._missed = False
 
         def execute(self, sql, *args, **kwargs):
-            if "SELECT id FROM type WHERE name" in str(sql) and args and args[0] == "A" and not self._missed:
+            target = None
+            if args:
+                first = args[0]
+                target = first[0] if isinstance(first, (list, tuple)) and first else first
+            if "SELECT id FROM type WHERE name" in str(sql) and target == "A" and not self._missed:
                 self._missed = True
                 return _EmptyCursor()
             return self._real.execute(sql, *args, **kwargs)
@@ -379,6 +468,10 @@ def test_ensure_type_reselects_id_after_ignored_insert(tmp_path):
         def fetchone(self):
             return None
 
-    raced = CanonicalStore(RaceConn(conn), run_id="r1")
+    race_conn = RaceConn(conn)
+    raced = CanonicalStore(race_conn, run_id="r1")
     assert raced._ensure_type("A") == id_a  # not the stale lastrowid == id_b
+    # Explicit proof the race path fired and the stale id differs from target.
+    assert race_conn._missed is True
+    assert id_a != id_b
     conn.close()

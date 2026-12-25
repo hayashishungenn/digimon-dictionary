@@ -306,11 +306,16 @@ class Fetcher:
         cached: FetchResult | None = None
         if not self._force:
             cached = self._read_cache(key) if self._cache_dir is not None else None
+            if cached is not None and max_bytes is not None and len(cached.content) > max_bytes:
+                if use_cache:
+                    # A cache hit must obey the same byte cap as a network read;
+                    # never silently serve oversized cached bytes.
+                    raise httpx.HTTPError(
+                        f"cached response {len(cached.content)} bytes exceeds limit {max_bytes}"
+                    )
+                cached = None  # forced refresh may still replace the oversized entry
             if use_cache and cached is not None:
-                if max_bytes is not None and len(cached.content) > max_bytes:
-                    cached = None
-                else:
-                    return cached
+                return cached
         reval_headers: dict[str, str] = {}
         if cached is not None:
             if cached.etag:

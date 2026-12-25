@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -551,13 +552,32 @@ def _target_sidecars(target: Path) -> dict[str, Path]:
     return {s: Path(str(target) + s) for s in ("-wal", "-shm", "-journal")}
 
 
-def _quiesce_target_for_replace(target: Path) -> None:
+def _target_fingerprint(target: Path) -> dict | None:
+    """Object identity of the current target file (detects swaps/writes)."""
+    if not target.exists() and not target.is_symlink():
+        return None
+    try:
+        st = target.stat()
+        sha = _sha256(target)
+    except OSError as exc:
+        raise RuntimeError(f"cannot fingerprint target database {target}: {exc}") from exc
+    if sha is None:
+        raise RuntimeError(f"cannot hash target database {target}")
+    return {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ino": getattr(st, "st_ino", None),
+        "dev": getattr(st, "st_dev", None),
+        "sha256": sha,
+    }
+
+
+def _quiesce_target_for_replace(target: Path) -> dict:
     """Prove `target` has no readers/writers or unhandled WAL/journal, or raise.
 
-    Never deletes target sidecars. A clean SQLite rw open + checkpoint +
-    exclusive begin + close is used to let SQLite itself retire harmless empty
-    WAL/SHM files; if any sidecar survives (e.g. a reader still holds the DB) or
-    a non-empty WAL/hot journal exists, the publish is refused.
+    Returns the target object fingerprint captured after quiescence; `_publish`
+    re-checks it immediately before the atomic replace so a file swap/modify
+    between the check and replace is refused. Never deletes target sidecars.
     """
     sidecars = _target_sidecars(target)
     if not target.exists():
@@ -566,7 +586,9 @@ def _quiesce_target_for_replace(target: Path) -> None:
             raise RuntimeError(
                 f"target database is absent but sidecar files exist ({residual}); refusing to publish"
             )
-        return
+        return {"absent": True}
+    if target.is_symlink() or not target.is_file():
+        raise RuntimeError(f"target database is not a regular file; refusing to publish: {target}")
     if sidecars["-journal"].exists():
         raise RuntimeError("target database has a journal file (hot/unhandled); refusing to publish")
     wal = sidecars["-wal"]
@@ -587,6 +609,20 @@ def _quiesce_target_for_replace(target: Path) -> None:
                 raise RuntimeError(
                     f"target database is busy (active readers/writers; checkpoint busy={busy})"
                 )
+            user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()}
+            if user_version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"target schema version {user_version} is newer than this build "
+                    f"({SCHEMA_VERSION}); refusing to publish over it"
+                )
+            if "source_sync_old" in tables:
+                raise RuntimeError(
+                    "target database has unresolved schema-migration residue "
+                    "(source_sync_old); refusing to publish over it"
+                )
             conn.execute("BEGIN EXCLUSIVE")
             conn.execute("COMMIT")
         finally:
@@ -598,27 +634,58 @@ def _quiesce_target_for_replace(target: Path) -> None:
         raise RuntimeError(
             f"target database still has sidecar files after quiesce ({remaining}); refusing to publish"
         )
+    return _target_fingerprint(target) or {"absent": True}
 
 
-def _publish(candidate: Path, target: Path) -> None:
+def _publish(candidate: Path, target: Path) -> tuple[str, str]:
     """Atomically replace the live DB with the (checkpointed) candidate.
 
-    Candidate and target are both validated immediately before the atomic
-    replace: the candidate must be a self-contained publishable DB (physical,
-    current schema, FK clean, non-empty business data, no sidecars) and the
-    target must be quiescent (no readers/writers, no unhandled WAL/journal).
-    Target sidecars are never deleted to bypass these checks.
+    Binds both objects: candidate identity is captured/verified, the target is
+    quiesced with the existing writer lock held by the caller, its object
+    fingerprint is re-checked immediately before ``os.replace``, and the
+    replacement's post-write SHA-256 is returned for a final same-object check.
+    Returns ``(expected_candidate_sha, actual_target_sha)``.
     """
     if any(p.exists() for p in _target_sidecars(candidate).values()):
         raise RuntimeError(f"candidate is not self-contained (sidecars present): {candidate}")
     if not verify_publishable_database(candidate):
         raise RuntimeError(f"candidate failed publishable database verification: {candidate}")
-    _quiesce_target_for_replace(target)
+    try:
+        candidate_sha = _sha256(candidate)
+        candidate_size = candidate.stat().st_size
+    except OSError as exc:
+        raise RuntimeError(f"cannot fingerprint candidate database {candidate}: {exc}") from exc
+    if not candidate_sha:
+        raise RuntimeError(f"cannot hash candidate database: {candidate}")
+    fingerprint = _quiesce_target_for_replace(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Final same-object check immediately before the atomic swap: catch a
+    # concurrent swap/modification of the target or candidate in the window
+    # between quiescence and replace.
+    current = _target_fingerprint(target) or {"absent": True}
+    if current != fingerprint:
+        raise RuntimeError(
+            "target database changed between quiescence check and atomic replace; "
+            "refusing to publish"
+        )
+    try:
+        candidate_now = _sha256(candidate)
+        if candidate_now != candidate_sha or candidate.stat().st_size != candidate_size:
+            raise RuntimeError("candidate database changed before atomic replace; refusing")
+    except OSError as exc:
+        raise RuntimeError(f"candidate database unreadable before replace: {exc}") from exc
     os.replace(candidate, target)
     # main file moved; drop only the candidate's leftover sidecars (ours)
     cleanup_db_files(candidate)
+    try:
+        actual_sha = _sha256(target) or ""
+    except OSError as exc:
+        # Never raise here: the target WAS replaced. Callers set db_published
+        # and report the mismatch truthfully instead of claiming DB unchanged.
+        logger.error("published target %s could not be re-read: %s", target, exc)
+        actual_sha = ""
     logger.info("published %s (atomic replace)", target)
+    return candidate_sha, actual_sha
 
 
 def _update_state(state: SyncState, records_by_source: dict[str, list],
@@ -764,6 +831,12 @@ def run(argv: list[str] | None = None, *, loader=None, reports_dir: Path | None 
     if missing:
         logger.error("unknown sources: %s", missing)
         return 1
+    if args.publish_partial and not args.partial_ok:
+        logger.error(
+            "--publish-partial is separate from --partial-ok: refusing to publish a "
+            "partial snapshot without explicit partial authorization (--partial-ok)"
+        )
+        return 1
 
     db_path = _resolve_db_path()
     candidate = db_path.with_name(db_path.stem + ".candidate.sqlite")
@@ -785,41 +858,57 @@ def run(argv: list[str] | None = None, *, loader=None, reports_dir: Path | None 
 
 
 def _backfill_manifest(db_path: Path, state: SyncState, reports_dir: Path,
-                       sources: list[str]) -> None:
-    """Write a publish manifest for an already-current database that predates
-    the manifest system (S0-1).
+                       sources: list[str]) -> bool:
+    """Write a publish manifest for an already-current legacy DB (no manifest).
 
-    Runs on the incremental no-op path so a DB published before manifests
-    existed still has a durable publish record, which backup/restore rely on.
-    No-op: skips when a manifest already exists.
+    Strict evidence: run_id from state, sources from state/DB, actual DB schema
+    version + snapshot date, DB hash, and a quality report whose db_sha256
+    matches the DB. Never fabricates a current date/run id; returns False on
+    failure so the caller cannot report success with missing/stale evidence.
     """
-    from pipeline.core.manifest import manifest_path_for, read_manifest, write_manifest
-
     mpath = manifest_path_for(db_path)
     if read_manifest(mpath) is not None:
-        return
-    run_id = state.get("sync_data").get("run_id")
-    snap_date = state.get("sync_data").get("snapshot_date")
-    schema_version = SCHEMA_VERSION
-    if not snap_date:
+        return True
+    state_sync = state.get("sync_data") or {}
+    run_id = state_sync.get("run_id")
+    if not run_id:
+        logger.error("cannot backfill publish manifest: state has no run_id")
+        return False
+    db_sha = _sha256(db_path)
+    report_path = reports_dir / "data-quality.json"
+    ok, reason = _report_matches_db(report_path, db_sha)
+    if not ok:
+        logger.error("cannot backfill publish manifest: %s", reason)
+        return False
+    snap_date = state_sync.get("snapshot_date")
+    schema_version = None
+    try:
+        conn = connect_readonly(db_path)
         try:
-            conn = connect_readonly(db_path)
-            try:
-                row = conn.execute(
-                    "SELECT snapshot_date FROM snapshot ORDER BY id DESC LIMIT 1"
-                ).fetchone()
-                snap_date = row["snapshot_date"] if row else _now()[:10]
-                schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            snap_date = _now()[:10]
+            schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            row = conn.execute(
+                "SELECT snapshot_date FROM snapshot ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row and row["snapshot_date"]:
+                snap_date = row["snapshot_date"]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.error("cannot backfill publish manifest: database unreadable: %s", exc)
+        return False
+    if not snap_date:
+        logger.error("cannot backfill publish manifest: no database snapshot_date evidence")
+        return False
+    manifest_sources = [s for s in (state_sync.get("sources") or sources) if s]
+    if not manifest_sources:
+        logger.error("cannot backfill publish manifest: no source-set evidence")
+        return False
     manifest = build_manifest(
-        run_id=run_id or f"backfill-{_now()}",
+        run_id=run_id,
         snapshot_date=snap_date,
-        sources=sources or state.get("sync_data").get("sources", []),
-        db_sha256=_sha256(db_path),
-        report_sha256=_sha256(reports_dir / "data-quality.json"),
+        sources=manifest_sources,
+        db_sha256=db_sha,
+        report_sha256=_sha256(report_path),
         schema_version=schema_version,
         image_stage="unknown",
         is_incremental_baseline=True,
@@ -829,8 +918,10 @@ def _backfill_manifest(db_path: Path, state: SyncState, reports_dir: Path,
     try:
         write_manifest(manifest, mpath)
         logger.info("backfilled publish manifest at %s", mpath)
+        return True
     except OSError as exc:
-        logger.warning("could not backfill publish manifest: %s", exc)
+        logger.error("could not backfill publish manifest: %s", exc)
+        return False
 
 
 def _mark_state_committed(db_path: Path, state: SyncState) -> bool:
@@ -852,11 +943,123 @@ def _mark_state_committed(db_path: Path, state: SyncState) -> bool:
     if manifest.get("state_committed"):
         return True
     manifest["state_committed"] = True
+    # propagate write failures: a silent False here used to look like the
+    # normal "no manifest" legacy path and could report success with a stale draft.
+    write_manifest(manifest, mpath)
+    return True
+
+
+def _db_latest_run_info(db_path: Path) -> dict | None:
+    """Latest overall sync_run row of the live DB, or None if unavailable."""
+    if not db_path.exists():
+        return None
     try:
-        write_manifest(manifest, mpath)
-    except OSError as exc:
-        logger.warning("could not mark manifest state_committed after recovery: %s", exc)
+        conn = connect_readonly(db_path)
+    except sqlite3.Error:
+        return None
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        if "sync_run" not in tables:
+            return None
+        row = conn.execute(
+            "SELECT run_id, status, sources, snapshot_date FROM sync_run "
+            "ORDER BY (started_at IS NULL), started_at DESC, run_id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "run_id": row["run_id"],
+            "status": row["status"],
+            "sources": sorted({x for x in (row["sources"] or "").split(",") if x}),
+            "snapshot_date": row["snapshot_date"],
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _report_matches_db(report_path: Path, db_sha: str | None) -> tuple[bool, str]:
+    """Validate the quality report's bound database content hash."""
+    if not db_sha:
+        return False, "database sha unavailable"
+    if not report_path.exists():
+        return False, f"quality report missing: {report_path}"
+    try:
+        data = json.loads(report_path.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"quality report unreadable ({report_path}): {exc}"
+    if not isinstance(data, dict):
+        return False, f"quality report is not a JSON object: {report_path}"
+    if data.get("db_sha256") != db_sha:
+        return False, (
+            f"quality report db_sha256={data.get('db_sha256')!r} does not match "
+            f"database sha {db_sha!r} (residual/stale report is not valid evidence)"
+        )
+    return True, ""
+
+
+def _verify_recovery_evidence(db_path: Path, state: SyncState,
+                              reports_dir: Path) -> bool:
+    """Verify report/state/manifest/DB all describe the same run + content hash."""
+    sync_data = state.get("sync_data") or {}
+    run_id = sync_data.get("run_id")
+    state_sources = sorted(sync_data.get("sources") or [])
+    if not run_id:
+        logger.error("recovery evidence: state has no run_id; refusing")
         return False
+    latest = _db_latest_run_info(db_path)
+    if latest is None or latest["run_id"] != run_id:
+        logger.error(
+            "recovery evidence: state run_id=%s does not match database latest run %s",
+            run_id, latest["run_id"] if latest else None,
+        )
+        return False
+    if latest["status"] != "ok" or latest["sources"] != state_sources:
+        logger.error(
+            "recovery evidence: database latest run %s (status=%s, sources=%s) does not "
+            "describe the reconciled state (sources=%s)",
+            run_id, latest["status"], latest["sources"], state_sources,
+        )
+        return False
+    db_sha = _sha256(db_path)
+    report_path = reports_dir / "data-quality.json"
+    ok, reason = _report_matches_db(report_path, db_sha)
+    if not ok:
+        logger.error("recovery evidence: %s; refusing", reason)
+        return False
+    mpath = manifest_path_for(db_path)
+    manifest = read_manifest(mpath)
+    if manifest is not None:
+        if manifest.get("run_id") != run_id:
+            logger.error(
+                "recovery evidence: publish manifest run_id=%s does not match "
+                "recovered run %s (residual manifest is not valid evidence); refusing",
+                manifest.get("run_id"), run_id,
+            )
+            return False
+        if not db_sha or manifest.get("database_sha256") != db_sha:
+            logger.error(
+                "recovery evidence: publish manifest database_sha256 does not match "
+                "database content hash; refusing"
+            )
+            return False
+        if manifest.get("state_committed") is not True:
+            logger.error(
+                "recovery evidence: publish manifest for run %s is not committed; refusing",
+                run_id,
+            )
+            return False
+        recorded = manifest.get("report_sha256")
+        report_sha = _sha256(report_path)
+        if not recorded or not report_sha or recorded != report_sha:
+            logger.error(
+                "recovery evidence: publish manifest report_sha256 does not match "
+                "the report describing this database; refusing"
+            )
+            return False
     return True
 
 
@@ -903,7 +1106,7 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
     try:
         latest = conn.execute(
             """SELECT run_id, status, sources, snapshot_date FROM sync_run
-               ORDER BY run_id DESC LIMIT 1"""
+               ORDER BY (started_at IS NULL), started_at DESC, run_id DESC LIMIT 1"""
         ).fetchone()
         run_rows = conn.execute(
             """SELECT source, status FROM source_sync WHERE run_id = ?""",
@@ -977,6 +1180,14 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
                 "insufficient for recovery (state and manifest unchanged)", report_path,
             )
             return 1
+        ok, reason = _report_matches_db(report_path, db_sha)
+        if not ok:
+            logger.error(
+                "publish manifest report_sha256 matches a residual/stale report: %s; "
+                "evidence is insufficient for recovery (state and manifest unchanged)",
+                reason,
+            )
+            return 1
     if not state.reconcile_from_db(db_path):
         logger.error(
             "recovery: reconcile_from_db(%s) failed for run %s; state and "
@@ -1026,6 +1237,13 @@ def _recover_uncommitted_publish(db_path: Path, state: SyncState,
                 "state_committed=false", report_path,
             )
             return 1
+        ok, reason = _report_matches_db(report_path, db_sha)
+        if not ok:
+            logger.error(
+                "recovery: regenerated quality report does not describe the published "
+                "database (%s); manifest stays state_committed=false", reason,
+            )
+            return 1
         recovered_manifest["report_sha256"] = new_report_sha
     try:
         write_manifest(recovered_manifest, mpath)
@@ -1063,25 +1281,58 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
     # rebuild the incremental markers from the DB's latest successful run and
     # persist them. This is what makes a publish whose state save failed (or a
     # killed process between publish and state save) recoverable on the next run.
-    if existing > 0 and not state.get("sync_data").get("sources"):
-        if state.reconcile_from_db(db_path):
+    if existing > 0:
+        sync_meta = state.get("sync_data") or {}
+        known_sources = sync_meta.get("sources") or []
+        latest_db = _db_latest_run_info(db_path)
+        state_run = sync_meta.get("run_id")
+        needs_reconcile = (not known_sources) or (
+            latest_db is not None and bool(state_run) and latest_db["run_id"] != state_run
+        )
+        if needs_reconcile:
+            if not state.reconcile_from_db(db_path):
+                logger.error(
+                    "database has %d digimon but its source set/latest successful run "
+                    "cannot be recovered from source_sync/sync_run; refusing to "
+                    "continue because rebuilding would overwrite or drop existing "
+                    "data (live DB/state/manifest unchanged)",
+                    existing,
+                )
+                return 1
+            reconciled = state.get("sync_data") or {}
+            if not reconciled.get("sources") or not reconciled.get("run_id"):
+                logger.error(
+                    "recovered state has no usable source set/run_id; refusing to "
+                    "continue (state unchanged)"
+                )
+                return 1
+            if not _verify_recovery_evidence(db_path, state, reports_dir):
+                logger.error(
+                    "recovery evidence is inconsistent (report/state/manifest/DB must "
+                    "describe the same run_id and content hash); state/manifest unchanged"
+                )
+                return 1
             try:
                 state.save()
             except OSError as exc:
-                # Never continue with an unpersisted recovery: a later run must
-                # still see the split and retry (P1-04).
                 logger.error(
                     "could not persist reconciled sync state: %s; refusing to "
                     "continue while the recovery is not durable", exc,
                 )
                 return 1
-            # _mark_state_committed returning False without a manifest is the
-            # normal legacy path (a later no-op backfills it), not a write failure.
-            if _mark_state_committed(db_path, state):
+            try:
+                marked = _mark_state_committed(db_path, state)
+            except OSError as exc:
+                logger.error(
+                    "could not mark publish manifest state_committed after recovery: %s; "
+                    "refusing to report success while evidence is inconsistent", exc,
+                )
+                return 1
+            if marked:
                 logger.info("marked prior publish manifest as state_committed=true")
             logger.info(
-                "reconciled sync state from database (previous publish may not "
-                "have committed .sync_state.json)"
+                "reconciled sync state from database (run %s, sources %s)",
+                reconciled.get("run_id"), reconciled.get("sources"),
             )
     # quality report is staged here and only promoted to reports_dir after a
     # successful publish, so data/reports/ never describes a rejected candidate
@@ -1174,7 +1425,12 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
                         "all sources unchanged since the last successful sync; "
                         "incremental no-op (database already current)"
                     )
-                    _backfill_manifest(db_path, state, reports_dir, sources)
+                    if not _backfill_manifest(db_path, state, reports_dir, sources):
+                        logger.error(
+                            "incremental no-op could not establish a consistent publish "
+                            "manifest/report description; refusing to report success"
+                        )
+                        return 1
                     return 0
 
         snap_date = _build_db(conn, records_by_source, sources, partial=partial,
@@ -1261,15 +1517,16 @@ def _run_locked(args, sources: list[str], db_path: Path, candidate: Path,
             cleanup_db_files(candidate)
             return 1
 
-        _publish(candidate, db_path)
+        expected_sha, actual_sha = _publish(candidate, db_path)
         db_published = True
-        db_sha = _sha256(db_path)
-        if not db_sha:
+        if not actual_sha or actual_sha != expected_sha:
             logger.error(
-                "DATABASE PUBLISHED but post-publish checksum could not be computed; "
-                "refusing to mark the snapshot complete"
+                "DATABASE PUBLISHED but final same-object verification failed "
+                "(expected sha=%s, actual sha=%s); refusing to mark the snapshot complete",
+                expected_sha, actual_sha,
             )
             return 1
+        db_sha = actual_sha
         # promote the staged quality report right after the DB replace — before
         # the manifest is written — so data/reports/ describes the live DB and
         # the manifest's report_sha256 matches the final promoted file (P2-01).

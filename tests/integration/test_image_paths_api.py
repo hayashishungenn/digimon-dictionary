@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
-import struct
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,14 @@ LEGACY = r"C:\Users\old\Github\Digimon_Dictionary\data\images"
 
 
 def _png(w: int = 32, h: int = 32) -> bytes:
-    return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", w, h) + b"\x08\x06\x00\x00\x00"
+    """Genuinely decodable PNG (full image decode is required since P2)."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGBA", (w, h), (200, 30, 30, 255)).save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _client():

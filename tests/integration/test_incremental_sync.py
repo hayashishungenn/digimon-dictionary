@@ -45,11 +45,23 @@ RECORDS = [
 ]
 
 
+def _seed_baseline_evidence(db: Path, reports_dir: Path) -> None:
+    """Seed only the legacy state source-set (no fake DB run/report) so existing
+    tests keep exercising their normal rebuild paths; tests that delete/corrupt
+    state establish their own formal DB evidence when needed."""
+    from pipeline.core.sync_state import SyncState
+
+    state = SyncState(db.parent / ".sync_state.json")
+    state.set("sync_data", sources=["dapi"])
+    state.save()
+
+
 @pytest.fixture
 def env_db(monkeypatch, tmp_path):
     db = tmp_path / "digidex.sqlite"
     conn = build_fixture_db(db)
     conn.close()
+    _seed_baseline_evidence(db, tmp_path / "reports")
     monkeypatch.setenv("DIGIDEX_DB", str(db))
     return db
 
